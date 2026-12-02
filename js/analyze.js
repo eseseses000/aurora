@@ -332,6 +332,99 @@ function detectShadowExcess(labels, fgClusters, A, conn, w, h) {
   return null;
 }
 
+// 背景に溶け込んだ淡い影・光彩の検出：
+// 文字の周囲の背景を、離れた背景から推定した色と比べ、近いほど色が変わっているかを調べる
+function detectSoftShadow(img, lab, A, w, h) {
+  const N = w * h;
+  const invA = A.map((v) => (v ? 0 : 1));
+  const dA = edt(A, w, h);
+  const ds = [];
+  for (let i = 0; i < N; i += 2) if (A[i]) ds.push(Math.sqrt(dA[i]));
+  const thick = Math.max(2, median(ds) * 2);
+  const R = Math.max(8, Math.min(30, Math.round(thick * 1.6)));
+  const dOut = edt(invA, w, h); // 文字からの距離の二乗
+  const near = new Uint8Array(N);
+  for (let i = 0; i < N; i++) near[i] = dOut[i] <= R * R ? 1 : 0;
+  const est = inpaint(img, near, 0); // 文字の周囲を遠くの背景で埋めた推定背景
+  const W = new Float32Array(N);
+  const halo = [];
+  for (let i = 0; i < N; i++) {
+    if (A[i] || !near[i]) continue;
+    const e = rgb2lab(est.data[i * 4], est.data[i * 4 + 1], est.data[i * 4 + 2]);
+    W[i] = dE([lab[i * 3], lab[i * 3 + 1], lab[i * 3 + 2]], e);
+    halo.push(i);
+  }
+  if (halo.length < 50) return null;
+  // 文字のすぐ外側（アンチエイリアスを除く）と、離れた位置の色の変化量
+  let sIn = 0, nIn = 0, sOut = 0, nOut = 0;
+  for (const i of halo) {
+    const d = Math.sqrt(dOut[i]);
+    if (d >= 2 && d <= 4) { sIn += W[i]; nIn++; }
+    else if (d >= R * 0.75) { sOut += W[i]; nOut++; }
+  }
+  const mIn = nIn ? sIn / nIn : 0, mOut = nOut ? sOut / nOut : 0;
+  if (globalThis.DEBUG) console.log('soft', { R, mIn, mOut });
+  if (mIn < 7 || mIn < mOut * 3 + 2) return null;
+  // 影の方向：変化量で重み付けした重心のずれ
+  let cx = 0, cy = 0, sw = 0, ux0 = 0, uy0 = 0;
+  for (const i of halo) { const x = i % w, y = (i / w) | 0; cx += x * W[i]; cy += y * W[i]; sw += W[i]; ux0 += x; uy0 += y; }
+  cx /= sw; cy /= sw; ux0 /= halo.length; uy0 /= halo.length;
+  let vx = cx - ux0, vy = cy - uy0;
+  const vl = Math.hypot(vx, vy);
+  const cand = [{ dx: 0, dy: 0 }];
+  if (vl > 0.3) {
+    vx /= vl; vy /= vl;
+    for (let t = 1; t <= Math.round(R * 0.7); t++) cand.push({ dx: Math.round(vx * t), dy: Math.round(vy * t) });
+  }
+  // 各候補で、ずらした文字からの距離に応じて変化量が減るかを相関で評価
+  let best = null;
+  const Wm = halo.map((i) => W[i]);
+  const mw = Wm.reduce((a, b) => a + b, 0) / Wm.length;
+  for (const c of cand) {
+    const S = new Uint8Array(N);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const sx = x - c.dx, sy = y - c.dy;
+      if (sx >= 0 && sx < w && sy >= 0 && sy < h && A[sy * w + sx]) S[y * w + x] = 1;
+    }
+    const dS = edt(S.map((v) => (v ? 0 : 1)), w, h);
+    const m = halo.map((i) => Math.exp(-Math.sqrt(dS[i]) / (R / 3)));
+    const mm = m.reduce((a, b) => a + b, 0) / m.length;
+    let num = 0, da = 0, db = 0;
+    for (let j = 0; j < m.length; j++) { num += (Wm[j] - mw) * (m[j] - mm); da += (Wm[j] - mw) ** 2; db += (m[j] - mm) ** 2; }
+    const corr = num / Math.sqrt(da * db || 1);
+    if (!best || corr > best.corr) best = { ...c, corr, dS };
+  }
+  if (globalThis.DEBUG) console.log('soft best', { dx: best.dx, dy: best.dy, corr: best.corr });
+  if (best.corr < 0.45) return null;
+  // ぼかし幅：変化量が半分になる距離
+  const prof = new Float64Array(R + 2), pn = new Float64Array(R + 2);
+  for (const i of halo) {
+    const d = Math.round(Math.sqrt(best.dS[i]));
+    if (d >= 1 && d <= R) { prof[d] += W[i]; pn[d]++; }
+  }
+  let w1 = 0;
+  for (let d = 1; d <= 3; d++) if (pn[d]) w1 = Math.max(w1, prof[d] / pn[d]);
+  let d50 = R;
+  for (let d = 1; d <= R; d++) if (pn[d] && prof[d] / pn[d] < w1 * 0.5) { d50 = d; break; }
+  // 影の色：文字に最も近い部分の色を、推定背景から2倍の方向へ外挿する
+  const L = [], a = [], b = [];
+  for (const i of halo) {
+    if (best.dS[i] <= 4) {
+      const e = rgb2lab(est.data[i * 4], est.data[i * 4 + 1], est.data[i * 4 + 2]);
+      L.push(e[0] + 2 * (lab[i * 3] - e[0])); a.push(e[1] + 2 * (lab[i * 3 + 1] - e[1])); b.push(e[2] + 2 * (lab[i * 3 + 2] - e[2]));
+    }
+  }
+  if (!L.length) return null;
+  const col = [Math.max(0, Math.min(100, median(L))), median(a), median(b)];
+  const haloMask = new Uint8Array(N);
+  const lim = (best.dx ** 2 + best.dy ** 2) ** 0.5 + d50 * 2 + 2;
+  for (let i = 0; i < N; i++) if (!A[i] && dOut[i] <= lim * lim) haloMask[i] = 1;
+  return {
+    shadow: { enabled: true, color: labHex(col), dx: best.dx, dy: best.dy, blur: Math.max(1, Math.round(d50 * 2 * 2) / 2) },
+    halo: haloMask,
+  };
+}
+
 // ---------- 行の検出 ----------
 // G：文字の形のマスク（縁取りを除いた塗りの部分）
 export function findLines(G, w, h, dir, nHint) {
@@ -619,7 +712,15 @@ export function analyzeRegion(img, opts = {}) {
       }
     }
     const bw = perim ? band / perim : 0;
-    shadow = { enabled: true, color: labHex(sLab), dx: shadowHit.dx, dy: shadowHit.dy, blur: bw > 1.5 ? Math.round(bw * 0.85 * 2) / 2 : 0 };
+    const blur = bw > 1.5 ? Math.round(bw * 0.85 * 2) / 2 : 0;
+    // ぼかしがある影は、見えている部分が背景と混ざって薄くなっているので、色を濃い側へ補正する
+    if (blur) { sLab = [0, 1, 2].map((c) => bgLab[c] + 1.4 * (sLab[c] - bgLab[c])); sLab[0] = Math.max(0, Math.min(100, sLab[0])); }
+    shadow = { enabled: true, color: labHex(sLab), dx: shadowHit.dx, dy: shadowHit.dy, blur };
+  }
+  let softHalo = null;
+  if (!shadow) {
+    const soft = detectSoftShadow(img, lab, fgAll, w, h);
+    if (soft) { shadow = soft.shadow; softHalo = soft.halo; }
   }
 
   // 背景と同じ色の塗り・縁取りの判定（例：白地に「白文字＋黒縁」）
@@ -740,6 +841,26 @@ export function analyzeRegion(img, opts = {}) {
     strokes[1] = { enabled: true, color: labHex(strokeBands[0].col), width: Math.round(wo * 2) / 2 };
     strokeTotal = wo + wi;
   }
+  // 縁取りに見えるものが、外へ向かって背景色に近づいていく場合は「ぼかした光彩（ずれ0の影）」とみなす
+  if (!shadow && strokeBands.length) {
+    const binCol = (b) => { const p = prof.find((q) => q.b === b); return p ? p.col : null; };
+    let glow = false, core = null;
+    if (strokeBands.length === 2) {
+      const inner = strokeBands[1].col, outer = strokeBands[0].col;
+      const r = distToSeg(outer, inner, bgLab);
+      if (r.t > 0.15 && r.t < 0.85 && r.d < r.len * 0.25 + 5) { glow = true; core = inner; }
+    } else {
+      const bd = strokeBands[0];
+      const cOut = binCol(bd.from), cIn = binCol(bd.to);
+      if (cOut && cIn && bd.to - bd.from >= 3 && dE(cOut, cIn) > 20 && dE(cOut, bgLab) < dE(cIn, bgLab) - 15) { glow = true; core = cIn; }
+    }
+    if (glow) {
+      const col = [0, 1, 2].map((c) => bgLab[c] + 2.2 * (core[c] - bgLab[c]));
+      col[0] = Math.max(0, Math.min(100, col[0]));
+      shadow = { enabled: true, color: labHex(col), dx: 0, dy: 0, blur: Math.round(strokeTotal * 2) / 2 };
+      strokes[0].enabled = false; strokes[1].enabled = false;
+    }
+  }
 
   // 文字の形（縁取りの内側）
   const G = new Uint8Array(N);
@@ -776,7 +897,7 @@ export function analyzeRegion(img, opts = {}) {
 
   // 消去用マスク：外周につながる背景以外すべて
   const erase = new Uint8Array(N);
-  for (let i = 0; i < N; i++) erase[i] = conn[i] ? 0 : 1;
+  for (let i = 0; i < N; i++) erase[i] = conn[i] && !(softHalo && softHalo[i]) ? 0 : 1;
 
   return {
     w, h, dir, G, gbox, lines, fill, strokes, shadow, fillIsBg,

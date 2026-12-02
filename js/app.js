@@ -26,11 +26,9 @@ function setStatus(msg, err = false) {
 const frame = () => new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
 
 // ---------- 画像の読み込み ----------
-$('#file').addEventListener('change', async (e) => {
-  const f = e.target.files[0];
-  if (!f) return;
+async function loadImageFile(f) {
+  const url = URL.createObjectURL(f);
   try {
-    const url = URL.createObjectURL(f);
     const img = new Image();
     img.decoding = 'async';
     img.src = url;
@@ -41,27 +39,88 @@ $('#file').addEventListener('change', async (e) => {
     const c = document.createElement('canvas');
     c.width = w; c.height = h;
     c.getContext('2d').drawImage(img, 0, 0, w, h);
+    return c;
+  } finally {
     URL.revokeObjectURL(url);
-    state.orig = c;
-    state.base = document.createElement('canvas'); state.base.width = w; state.base.height = h;
-    state.comp = document.createElement('canvas'); state.comp.width = w; state.comp.height = h;
-    state.w = w; state.h = h;
-    state.layers = []; state.cur = null; state.sel = null; state.zoom = 1;
-    view.width = w; view.height = h;
-    $('#placeholder').hidden = true;
-    $('#btnSave').disabled = false;
+  }
+}
+function setImage(c) {
+  const w = c.width, h = c.height;
+  state.orig = c;
+  state.base = document.createElement('canvas'); state.base.width = w; state.base.height = h;
+  state.comp = document.createElement('canvas'); state.comp.width = w; state.comp.height = h;
+  state.w = w; state.h = h;
+  state.sel = null; state.zoom = 1;
+  view.width = w; view.height = h;
+  $('#placeholder').hidden = true;
+  $('#btnSave').disabled = false;
+  $('#selbar').hidden = true;
+}
+
+$('#file').addEventListener('change', async (e) => {
+  const f = e.target.files[0];
+  e.target.value = '';
+  if (!f) return;
+  try {
+    const c = await loadImageFile(f);
+    state.layers = []; state.cur = null;
+    setImage(c);
     rebuildBase();
     applyZoom();
     setMode('select');
     renderLayerList();
     showEditor();
-    setStatus(s < 1 ? `画像を ${w}×${h} に縮小して読み込んだ。` : '');
+    setStatus('');
   } catch (err) {
     console.error(err);
-    setStatus('画像を読み込めなかった。', true);
+    setStatus('画像を読み込めなかった', true);
   }
-  e.target.value = '';
 });
+
+// 文字レイヤーを別の画像に移す
+$('#fileB').addEventListener('change', async (e) => {
+  const f = e.target.files[0];
+  e.target.value = '';
+  if (!f || !state.layers.length) return;
+  try {
+    const c = await loadImageFile(f);
+    const aw = state.w, ah = state.h;
+    const k = Math.min(c.width / aw, c.height / ah);
+    const moved = state.layers.map((l) => {
+      const b = layoutGlyphs(l).bounds;
+      const cx = l.x + (b.x0 + b.x1) / 2, cy = l.y + (b.y0 + b.y1) / 2;
+      const n = scaleLayer(l, k);
+      const nb = layoutGlyphs(n).bounds;
+      n.x = Math.round((cx / aw * c.width - (nb.x0 + nb.x1) / 2) * 2) / 2;
+      n.y = Math.round((cy / ah * c.height - (nb.y0 + nb.y1) / 2) * 2) / 2;
+      n.erase = false; n.patch = null; n.res = null; n.rect = null;
+      return n;
+    });
+    setImage(c);
+    state.layers = moved;
+    state.cur = moved[moved.length - 1] || null;
+    rebuildBase();
+    applyZoom();
+    setMode('move');
+    renderLayerList();
+    showEditor();
+    setStatus('');
+  } catch (err) {
+    console.error(err);
+    setStatus('画像を読み込めなかった', true);
+  }
+});
+
+const r2 = (v) => Math.round(v * 2) / 2;
+function scaleLayer(l, k) {
+  const n = JSON.parse(JSON.stringify({ ...l, res: null, patch: null }));
+  n.id = l.id;
+  n.size = Math.round(l.size * k * 10) / 10;
+  n.spacing = Math.round(l.spacing * k * 10) / 10;
+  n.strokes = l.strokes.map((s) => ({ ...s, width: r2(s.width * k) }));
+  n.shadow = { ...l.shadow, dx: r2(l.shadow.dx * k), dy: r2(l.shadow.dy * k), blur: r2(l.shadow.blur * k) };
+  return n;
+}
 
 function rebuildBase() {
   const b = state.base.getContext('2d');
@@ -73,13 +132,12 @@ function rebuildBase() {
 
 // ---------- 表示 ----------
 function fitScale() {
-  const sw = stage.clientWidth - 2, maxH = window.innerHeight * 0.58;
-  return Math.min(sw / state.w, maxH / state.h);
+  const sw = stage.clientWidth - 2, sh = stage.clientHeight - 2;
+  return Math.min(sw / state.w, sh / state.h);
 }
 function scale() { return fitScale() * state.zoom; }
 function applyZoom() {
   if (!state.orig) return;
-  stage.style.height = `${Math.round(state.h * fitScale()) + 2}px`;
   const s = scale();
   view.style.width = `${Math.round(state.w * s)}px`;
   view.style.height = `${Math.round(state.h * s)}px`;
@@ -170,11 +228,26 @@ function normRect(s) {
 }
 
 let drag = null;
+const pts = new Map();
+function pinchInfo() {
+  const [a, b] = [...pts.values()];
+  return { d: Math.hypot(a.x - b.x, a.y - b.y) || 1 };
+}
 view.addEventListener('pointerdown', (e) => {
   if (!state.orig || state.mode === 'pan') return;
   e.preventDefault();
-  view.setPointerCapture(e.pointerId);
+  try { view.setPointerCapture(e.pointerId); } catch (_) { /* 無視 */ }
+  pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
   const p = toImage(e);
+  if (state.mode === 'move' && pts.size === 2 && state.cur) {
+    // 2本指：拡大縮小
+    const l = state.cur;
+    const b = layoutGlyphs(l).bounds;
+    drag = { type: 'pinch', d0: pinchInfo().d, src: JSON.parse(JSON.stringify({ ...l, res: null, patch: null })),
+      cx: l.x + (b.x0 + b.x1) / 2, cy: l.y + (b.y0 + b.y1) / 2 };
+    return;
+  }
+  if (pts.size > 1) return;
   if (state.mode === 'select') {
     state.sel = { x0: p.x, y0: p.y, x1: p.x, y1: p.y };
     $('#selbar').hidden = true;
@@ -189,23 +262,39 @@ view.addEventListener('pointerdown', (e) => {
   requestRender();
 });
 view.addEventListener('pointermove', (e) => {
+  if (pts.has(e.pointerId)) pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
   if (!drag) return;
+  if (drag.type === 'pinch') {
+    if (pts.size < 2 || !state.cur) return;
+    const k = Math.max(0.05, pinchInfo().d / drag.d0);
+    const n = scaleLayer(drag.src, k);
+    const nb = layoutGlyphs(n).bounds;
+    const l = state.cur;
+    Object.assign(l, { size: n.size, spacing: n.spacing, strokes: n.strokes, shadow: n.shadow });
+    l.x = r2(drag.cx - (nb.x0 + nb.x1) / 2);
+    l.y = r2(drag.cy - (nb.y0 + nb.y1) / 2);
+    syncEditor();
+    markDirty();
+    return;
+  }
   const p = toImage(e);
   if (drag.type === 'select') { state.sel.x1 = p.x; state.sel.y1 = p.y; requestRender(); }
   else if (drag.type === 'move' && state.cur) {
-    state.cur.x = Math.round((drag.lx + p.x - drag.sx) * 2) / 2;
-    state.cur.y = Math.round((drag.ly + p.y - drag.sy) * 2) / 2;
+    state.cur.x = r2(drag.lx + p.x - drag.sx);
+    state.cur.y = r2(drag.ly + p.y - drag.sy);
     syncEditor(['x', 'y']);
     markDirty();
   }
 });
-const endDrag = () => {
+const endDrag = (e) => {
+  pts.delete(e.pointerId);
   if (drag && drag.type === 'select') {
     const r = normRect(state.sel);
     if (r.w >= 8 && r.h >= 8) $('#selbar').hidden = false;
     else state.sel = null;
     requestRender();
   }
+  if (drag && drag.type === 'pinch' && pts.size > 0) { drag = null; return; }
   drag = null;
 };
 view.addEventListener('pointerup', endDrag);
@@ -221,20 +310,20 @@ async function analyze() {
   const dir = state.dir;
   $('#btnAnalyze').disabled = true;
   try {
-    setStatus('色と形を解析中…');
+    setStatus('解析中…');
     await frame();
     const crop = state.orig.getContext('2d').getImageData(r.x, r.y, r.w, r.h);
     let res;
     try { res = analyzeRegion(crop, { dir }); }
     catch (e) { setStatus(e.message, true); return; }
 
-    setStatus('文字を認識中…（初回は数秒～数十秒かかる）');
+    setStatus('文字を認識中…');
     await frame();
     let text = '';
     try {
       // 2通りの大きさで認識して、確信度の高いほうを採用する
       const prog = (m) => {
-        if (m.status && typeof m.progress === 'number') setStatus(`文字を認識中… ${statusLabel(m.status)} ${Math.round(m.progress * 100)}%`);
+        if (m.status && typeof m.progress === 'number') setStatus(`文字を認識中… ${Math.round(m.progress * 100)}%`);
       };
       const a = await recognize(makeOcrCanvas(res, 56), dir, prog);
       const b = await recognize(makeOcrCanvas(res, 84), dir, prog);
@@ -273,15 +362,15 @@ async function analyze() {
     renderLayerList();
     const nStroke = layer.strokes.filter((s) => s.enabled).length;
     const parts = [
-      `塗り：${layer.fill.type === 'linear' ? 'グラデーション' : '単色'}`,
-      `縁取り：${nStroke ? nStroke + '層' : 'なし'}`,
-      `影：${layer.shadow.enabled ? 'あり' : 'なし'}`,
-      `フォント：${def.label}${def.cat ? '（' + def.cat + '）' : ''}`,
+      layer.fill.type === 'linear' ? 'グラデ' : '単色',
+      nStroke ? `縁${nStroke}層` : '縁なし',
+      layer.shadow.enabled ? (layer.shadow.blur ? '影（ぼかし）' : '影') : '影なし',
+      def.label,
     ];
-    setStatus('解析した。' + parts.join('／') + (ocrFailed ? '\n文言を認識できなかったので仮の文字を入れた。下の欄で書き換えて「サイズ・位置を再計算」を押して。' : ''));
+    setStatus(parts.join('／') + (ocrFailed ? '\n文言を認識できなかった' : ''));
   } catch (e) {
     console.error(e);
-    setStatus('解析中にエラーが起きた：' + e.message, true);
+    setStatus('エラー：' + e.message, true);
   } finally {
     $('#btnAnalyze').disabled = false;
   }
@@ -316,6 +405,7 @@ function statusLabel(s) {
 
 // ---------- レイヤー一覧 ----------
 function renderLayerList() {
+  $('#lblB').setAttribute('aria-disabled', state.layers.length ? 'false' : 'true');
   const box = $('#layers');
   box.innerHTML = '';
   state.layers.forEach((l) => {
@@ -357,6 +447,7 @@ function showEditor() {
   });
   sel.value = l.fontId;
   renderRank();
+  $$('#editor [data-needres]').forEach((el) => (el.hidden = !l.res));
   syncEditor();
 }
 function renderRank() {
@@ -364,8 +455,8 @@ function renderRank() {
   const el = $('#rank');
   if (!l || !l.rank || !l.rank.length) { el.innerHTML = ''; return; }
   const top = l.rank[0];
-  el.innerHTML = `判定：<b>${top.cat}</b>　近い順：` + l.rank.slice(0, 5)
-    .map((r, i) => `${i + 1}. ${r.label}（${Math.round(Math.max(0, r.score) * 100)}）`).join('　');
+  el.innerHTML = `<b>${top.cat}</b>　` + l.rank.slice(0, 3)
+    .map((r, i) => `${i + 1}. ${r.label}`).join('　');
 }
 function syncEditor(keys) {
   const l = state.cur;
@@ -429,7 +520,7 @@ $('#btnRejudge').onclick = () => {
   l.fontId = def.id; l.family = def.family; l.weight = def.weight;
   showEditor();
   markDirty();
-  setStatus(`フォントを判定し直した：${def.label}（${def.cat}）`);
+  setStatus(`${def.label}（${def.cat}）`);
 };
 $('#btnRefit').onclick = () => {
   const l = state.cur;
@@ -438,7 +529,7 @@ $('#btnRefit').onclick = () => {
   Object.assign(l, pickFit(fitLayer(resFor(l), l.text, def, { x: l.rect.x, y: l.rect.y })));
   syncEditor();
   markDirty();
-  setStatus('サイズ・字間・行間・位置を計算し直した。');
+  setStatus('');
 };
 function pickFit(f) {
   return { size: f.size, spacing: f.spacing, lineHeight: f.lineHeight, x: f.x, y: f.y };
@@ -482,15 +573,15 @@ function initFonts() {
   fonts = detectFonts();
   const ios = fonts.filter((f) => !f.pc);
   if (ios.length) fonts = ios; // iPhone／Mac では PC 用候補を使わない
-  $('#fontInfo').textContent = '使えるフォント：' + (fonts.map((f) => f.label).join('、') || 'なし');
+  $('#fontInfo').textContent = 'フォント：' + (fonts.map((f) => f.label).join('、') || 'なし');
 }
 initFonts();
 
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js').then(() => navigator.serviceWorker.ready).then(() => {
-    $('#swInfo').textContent = 'オフライン用のデータは保存済み。';
+    $('#swInfo').textContent = 'オフライン：準備済み';
   }).catch((e) => {
-    $('#swInfo').textContent = 'オフライン用データの保存に失敗した：' + e.message;
+    $('#swInfo').textContent = 'オフライン：失敗（' + e.message + '）';
   });
 }
 
