@@ -230,13 +230,17 @@ export function rankFonts(res, text, fonts) {
       const ar = Math.abs(Math.log(g.aspect / p.obs.aspect));
       s += iou - ar * 0.15;
     });
-    return { def, score: s / use.length };
+    // 端末のフォントをわずかに優先する（同梱の装飾的なフォントが僅差で選ばれるのを避ける）
+    return { def, score: s / use.length + (def.bundled ? 0 : 0.015) };
   });
   scores.sort((a, b) => b.score - a.score);
   return scores;
 }
 
 // ---------- 寸法・位置合わせ ----------
+export function measureInk(layer) {
+  return measure(layer);
+}
 function measure(layer) {
   const r = renderLayer(layer, { fillOnly: true });
   const bb = inkBBox(r.canvas, 100);

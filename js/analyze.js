@@ -1029,6 +1029,8 @@ export function analyzeRegion(img, opts = {}) {
   }
 
   return {
+    // 縁取りやはっきりした影が見つかった＝色の解析が文字の構造をとらえている
+    structured: strokes.some((t) => t.enabled) || (!!shadowHit && glowK < 0),
     img, w, h, dir, G, gbox, lines, fill, strokes, shadow, fillIsBg,
     bg: labHex(bgLab), strokeTotal, erase,
   };
@@ -1231,13 +1233,13 @@ export function refineWithMask(res, G) {
     const d = Math.sqrt(dOut[i]);
     const x = i % w, y = (i / w) | 0;
     const l = rgb2lab(data[i * 4], data[i * 4 + 1], data[i * 4 + 2]);
-    if (d >= 2 && d <= 4) for (let c = 0; c < 3; c++) nearC[c].push(l[c]);
+    if (d >= 3 && d <= 6) for (let c = 0; c < 3; c++) nearC[c].push(l[c]);
     else if ((x < ringW || y < ringW || x >= w - ringW || y >= h - ringW) && d > thick) for (let c = 0; c < 3; c++) farC[c].push(l[c]);
   }
   let shadow = res.shadow;
   if (nearC[0].length && farC[0].length) {
     const nc = nearC.map(median), fc = farC.map(median);
-    if (dE(nc, fc) > 15) {
+    if (dE(nc, fc) > 18) {
       // 光彩の広がり：近い色が続く距離
       let reach = R;
       for (let d = 3; d <= R; d++) {
@@ -1366,4 +1368,39 @@ export function subResult(res, line) {
   }
   const fill = samples.length > 20 && !res.strokeTotal ? analyzeFill(samples, [line], dir, box) : res.fill;
   return { ...res, lines: [line], gbox: box, fill };
+}
+
+// 文字の形 G の内側の画素から塗りを読み直す
+export function maskFill(res, G) {
+  const { w, h, img, dir } = res;
+  const data = img.data, N = w * h;
+  const dIn = edt(G, w, h);
+  const idx = [];
+  for (let i = 0; i < N; i++) if (G[i]) idx.push(i);
+  if (idx.length < 20) return res.fill;
+  const deep = idx.filter((i) => dIn[i] >= 4);
+  const use = deep.length > 50 ? deep : idx;
+  const stp = Math.max(1, Math.floor(use.length / 20000));
+  const samples = [];
+  let x0 = w, y0 = h, x1 = 0, y1 = 0;
+  for (let j = 0; j < use.length; j += stp) {
+    const i = use[j], x = i % w, y = (i / w) | 0;
+    if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+    samples.push({ x, y, lab: rgb2lab(data[i * 4], data[i * 4 + 1], data[i * 4 + 2]), rgb: [data[i * 4], data[i * 4 + 1], data[i * 4 + 2]] });
+  }
+  return analyzeFill(samples, findLines(G, w, h, dir), dir, { x0, y0, x1: x1 + 1, y1: y1 + 1 });
+}
+
+// 文字の形 G の輪郭のくっきり具合（輪郭上の明るさの勾配の平均）
+export function edgeSharpness(res, G) {
+  const { w, h, img } = res;
+  const d = img.data;
+  const L = (i) => 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2];
+  let s = 0, n = 0;
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+    const i = y * w + x;
+    if (!G[i] || (G[i - 1] && G[i + 1] && G[i - w] && G[i + w])) continue;
+    s += Math.hypot(L(i + 1) - L(i - 1), L(i + w) - L(i - w)); n++;
+  }
+  return n ? s / n : 0;
 }

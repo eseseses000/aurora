@@ -126,6 +126,19 @@ function mainBand(res, line, vertical) {
   return { c0: Math.max(line.c0, line.c0 + best.s - m), c1: Math.min(line.c1, line.c0 + best.e + 1 + m) };
 }
 
+// 縦書きの1列を、元画像のまま左に90度回して横長にする
+function rotatedColumn(res, line) {
+  const pad = Math.round((line.c1 - line.c0) * 0.15);
+  const src = photoCanvas(res, line.c0, line.a0, line.c1, line.a1, pad);
+  const c = document.createElement('canvas');
+  c.width = src.height; c.height = src.width;
+  const ctx = c.getContext('2d');
+  ctx.translate(0, c.height);
+  ctx.rotate(-Math.PI / 2);
+  ctx.drawImage(src, 0, 0);
+  return c;
+}
+
 // 縦書きの1列を、1文字ずつ横に並べた画像にする
 // 文字の大きさが列の途中で変わっても対応できるよう、文字ごとの幅を見て区切り、近くの文字の大きさで拡大縮小する
 function stackColumn(res, line0, photo, mf = 1.15) {
@@ -180,9 +193,7 @@ function stackColumn(res, line0, photo, mf = 1.15) {
     const k = S / base[i];
     const g = photo ? photoCanvas(res, c.x0, c.y0, c.x1, c.y1, 0) : maskCanvas(res, c.x0, c.y0, c.x1, c.y1, 0);
     const dw = widths[i], dh = Math.max(2, Math.round((c.y1 - c.y0) * k));
-    // 小さい文字（っ・ゃ・、など）は横書きと同じく下に寄せる
-    const small = Math.max(c.x1 - c.x0, c.y1 - c.y0) < base[i] * 0.7;
-    ctx.drawImage(g, cx, small ? pad + S - dh : Math.round(pad + (S - dh) / 2), dw, dh);
+    ctx.drawImage(g, cx, Math.round(pad + (S - dh) / 2), dw, dh);
     cx += dw + pad;
   });
   return out;
@@ -199,7 +210,7 @@ export async function recognize(res, dir, onProgress) {
     const pad = Math.round(thick * 0.15);
     // 文字の形だけを白黒にした画像と、元画像の両方で認識し、確信度の高いほうを使う
     const imgs = dir === 'v'
-      ? [stackColumn(res, l, false, 'dp'), stackColumn(res, l, true, 'dp'), stackColumn(res, l, false), stackColumn(res, l, true)]
+      ? [stackColumn(res, l, false, 'dp'), stackColumn(res, l, true, 'dp'), stackColumn(res, l, false), stackColumn(res, l, true), rotatedColumn(res, l)]
       : [maskCanvas(res, l.a0, l.c0, l.a1, l.c1, pad), photoCanvas(res, l.a0, l.c0 - pad, l.a1, l.c1 + pad, pad)];
     let r = { text: '', conf: 0 };
     for (const img of imgs) {
@@ -220,4 +231,65 @@ export async function warmUp() { await init(); }
 // 動作確認用：認識に渡す画像
 export function debugImages(res, dir) {
   return res.lines.map((l) => (dir === 'v' ? [stackColumn(res, l, false, 'dp'), stackColumn(res, l, false)] : [maskCanvas(res, l.a0, l.c0, l.a1, l.c1, 10)]).map((c) => c.toDataURL()));
+}
+
+// ---------- 文字の位置の検出（PP-OCRv5 検出モデル） ----------
+let detSession = null;
+async function initDet(onProgress) {
+  await init(onProgress);
+  if (!detSession) {
+    const buf = await fetch(abs('models/ppocrv5_det.ort')).then((r) => { if (!r.ok) throw new Error('検出モデルを読み込めない'); return r.arrayBuffer(); });
+    detSession = await ort.InferenceSession.create(buf, { executionProviders: ['wasm'] });
+  }
+}
+
+// 範囲選択した画像（ImageData）から、文字の列・行の矩形を返す
+export async function detect(img, onProgress) {
+  await initDet(onProgress);
+  const { width: w, height: h } = img;
+  const sc = Math.min(1.5, 960 / Math.max(w, h));
+  const nw = Math.max(32, Math.round((w * sc) / 32) * 32), nh = Math.max(32, Math.round((h * sc) / 32) * 32);
+  const src = document.createElement('canvas');
+  src.width = w; src.height = h;
+  src.getContext('2d').putImageData(img, 0, 0);
+  const c = document.createElement('canvas');
+  c.width = nw; c.height = nh;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(src, 0, 0, nw, nh);
+  const d = ctx.getImageData(0, 0, nw, nh).data;
+  const P = nw * nh;
+  const x = new Float32Array(3 * P);
+  const mean = [0.485, 0.456, 0.406], std = [0.229, 0.224, 0.225];
+  for (let i = 0; i < P; i++) for (let ch = 0; ch < 3; ch++) x[ch * P + i] = (d[i * 4 + ch] / 255 - mean[ch]) / std[ch];
+  const out = await detSession.run({ [detSession.inputNames[0]]: new ort.Tensor('float32', x, [1, 3, nh, nw]) });
+  const p = out[detSession.outputNames[0]].data;
+  // しきい値0.3で二値化し、つながった塊ごとに矩形を求める
+  const seen = new Uint8Array(P), q = new Int32Array(P);
+  const boxes = [];
+  for (let st = 0; st < P; st++) {
+    if (seen[st] || p[st] <= 0.3) continue;
+    let qh = 0, qt = 0, x0 = nw, y0 = nh, x1 = 0, y1 = 0, sum = 0;
+    seen[st] = 1; q[qt++] = st;
+    while (qh < qt) {
+      const i = q[qh++], xx = i % nw, yy = (i / nw) | 0;
+      sum += p[i];
+      if (xx < x0) x0 = xx; if (xx > x1) x1 = xx; if (yy < y0) y0 = yy; if (yy > y1) y1 = yy;
+      const nb = [xx > 0 ? i - 1 : -1, xx < nw - 1 ? i + 1 : -1, yy > 0 ? i - nw : -1, yy < nh - 1 ? i + nw : -1];
+      for (const j of nb) if (j >= 0 && !seen[j] && p[j] > 0.3) { seen[j] = 1; q[qt++] = j; }
+    }
+    if (qt < 12 || sum / qt < 0.5) continue;
+    // 検出結果は文字の中心付近に縮んでいるので、広げる（PaddleOCR の unclip と同じ考え方）
+    const fx = w / nw, fy = h / nh;
+    let bx0 = x0 * fx, by0 = y0 * fy, bx1 = (x1 + 1) * fx, by1 = (y1 + 1) * fy;
+    const bw = bx1 - bx0, bh = by1 - by0;
+    const dd = (bw * bh * 1.5) / (2 * (bw + bh));
+    // 長い方向には、端の細い字画（「一」など）が切れないよう少し余分に広げる
+    const sh = Math.min(bw, bh) + dd * 2;
+    const ex = bw >= bh ? sh * 0.1 : 0, ey = bw >= bh ? 0 : sh * 0.1;
+    boxes.push({
+      x0: Math.max(0, Math.floor(bx0 - dd - ex)), y0: Math.max(0, Math.floor(by0 - dd - ey)),
+      x1: Math.min(w, Math.ceil(bx1 + dd + ex)), y1: Math.min(h, Math.ceil(by1 + dd + ey)), area: qt,
+    });
+  }
+  return boxes;
 }

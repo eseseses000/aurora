@@ -1,8 +1,8 @@
-import { analyzeRegion, inpaint, findLines, gradientEndpoints, localContrastMasks, refineWithMask, splitBySize, subResult } from './analyze.js';
-import { detectFonts, rankFonts, fitLayer, BUNDLED, registerBundled, loadBundled, bundledLoaded } from './fonts.js';
+import { analyzeRegion, inpaint, findLines, gradientEndpoints, localContrastMasks, refineWithMask, maskFill, edgeSharpness } from './analyze.js';
+import { detectFonts, rankFonts, fitLayer, measureInk, BUNDLED, registerBundled, loadBundled, bundledLoaded } from './fonts.js';
 
-const APP_VERSION = 'v6'; // sw.js の VERSION と合わせる
-import { recognize, warmUp } from './ocr.js';
+const APP_VERSION = 'v8'; // sw.js の VERSION と合わせる
+import { recognize, warmUp, detect } from './ocr.js';
 import { drawLayer, hitLayer, layerCorners, textLines, layoutGlyphs } from './render.js';
 
 const $ = (s) => document.querySelector(s);
@@ -369,91 +369,202 @@ async function analyze() {
 
     setStatus('文字を認識中…');
     await frame();
-    let text = '';
-    try {
-      // 色の解析で得た文字の形と、明暗から求めた2つの形で認識し、確信度の最も高いものを採用する
-      const cands = [res.G, ...localContrastMasks(crop, dir)];
-      let best = null, bi = 0;
-      for (let k = 0; k < cands.length; k++) {
-        const G = cands[k];
-        let any = false; for (let i = 0; i < G.length; i++) if (G[i]) { any = true; break; }
-        if (!any) continue;
-        const rc = k === 0 ? res : { ...res, G, lines: findLines(G, res.w, res.h, dir) };
-        const r0 = await recognize(rc, dir, (m) => setStatus(m));
-        // 確信度に、読めた文字数（記号のノイズを除く）を掛けて比べる
-        const n = [...r0.text].filter((ch) => !/[\s\-‐‑–—―:;・·…‥_~|｜'"`,.。、]/.test(ch)).length;
-        r0.n = n;
-        const score = r0.conf * n - (k === 0 ? 0 : 0.03);
-        if (globalThis.DEBUG) console.log('cand', k, r0.text, r0.conf);
-        if (r0.text && (!best || score > best.score)) { best = { ...r0, score }; bi = k; }
-      }
-      // 文字数の最大値で割って、確信度の尺度にそろえる
-      if (best) {
-        text = best.text;
-        if (bi > 0) res = refineWithMask(res, cands[bi]);
-      }
-    } catch (e) { console.error(e); }
-    let ocrFailed = false;
-    const tl = textLines(text).filter((s) => s.trim());
-    if (tl.length) res.lines = findLines(res.G, res.w, res.h, dir, tl.length);
-    else { ocrFailed = true; text = res.lines.map(() => 'テキスト').join('\n') || 'テキスト'; }
+    let text = '', ocrFailed = false;
+    const masks = [res.G, ...localContrastMasks(crop, dir)];
+    // 認識結果の比べ方：確信度に、読めた文字数（記号のノイズを除く）を掛ける
+    const scoreOf = (r0, k) => {
+      const n = [...r0.text].filter((ch) => !/[\s\-‐‑–—―:;・·…‥_~|｜'"`,.。、]/.test(ch)).length;
+      return r0.conf * n - (k === 0 ? 0 : 0.03);
+    };
+    const W = res.w, H = res.h;
+    const bboxOf = (G) => {
+      let x0 = W, y0 = H, x1 = -1, y1 = -1;
+      for (let i = 0; i < G.length; i++) if (G[i]) { const x = i % W, y = (i / W) | 0; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+      return x1 < 0 ? null : { x0, y0, x1: x1 + 1, y1: y1 + 1 };
+    };
 
-    // 文字の大きさが途中で変わる場合は、変わるところでレイヤーを分ける
-    let units = [{ res, text }];
-    const parts = tl.length ? splitBySize(res) : [];
-    if (parts.length > res.lines.length) {
-      units = [];
-      // 部分ごとに認識する。文字数がセルの数と大きく違う場合は、全体の認識結果から文字数で切り分けて使う
-      const whole = [...tl.join('')];
-      let pos = 0;
-      for (const p of parts) {
-        const sub = subResult(res, p.line);
-        let t = '';
-        try { t = (await recognize(sub, dir)).text.replace(/\n/g, ''); } catch (e) { console.error(e); }
-        const n = p.cells.length;
-        const slice = whole.slice(pos, pos + n).join('');
-        pos += n;
-        if (!t || Math.abs([...t].length - n) > 1) t = slice || t;
-        units.push({ res: sub, text: t || 'テキスト' });
+    // 1. 検出モデルで文字の列・行の位置を求め、列・行ごとに読む（背景のノイズを除くため）
+    let parts = null, allParts = null;
+    let boxes = [];
+    try { boxes = await detect(crop, (m) => setStatus(m)); } catch (e) { console.error(e); }
+    if (boxes.length) {
+      if (dir === 'v') boxes.sort((p, q) => q.x1 - p.x1 || p.y0 - q.y0); else boxes.sort((p, q) => p.y0 - q.y0 || p.x0 - q.x0);
+      parts = [];
+      for (const b of boxes) {
+        let best = null;
+        const cands = [];
+        for (let k = 0; k < masks.length; k++) {
+          const Gb = new Uint8Array(W * H);
+          let any = false;
+          for (let y = b.y0; y < b.y1; y++) for (let x = b.x0; x < b.x1; x++) { const i = y * W + x; if (masks[k][i]) { Gb[i] = 1; any = true; } }
+          if (!any) continue;
+          let rc;
+          if (k === 0) {
+            const er = new Uint8Array(W * H);
+            const m = 6 + Math.round(res.shadow && res.shadow.enabled ? res.shadow.blur : 0);
+            for (let y = Math.max(0, b.y0 - m); y < Math.min(H, b.y1 + m); y++) for (let x = Math.max(0, b.x0 - m); x < Math.min(W, b.x1 + m); x++) er[y * W + x] = res.erase[y * W + x];
+            rc = { ...res, G: Gb, gbox: bboxOf(Gb), lines: findLines(Gb, W, H, dir), erase: er };
+            rc.fill = maskFill(rc, Gb);
+          } else rc = refineWithMask(res, Gb);
+          if (!rc.lines.length || !rc.gbox) continue;
+          const r0 = await recognize(rc, dir, (m) => setStatus(m));
+          if (!r0.text) continue;
+          cands.push({ k, sc: scoreOf(r0, k), rc, text: r0.text.replace(/\n/g, ''), sharp: edgeSharpness(rc, Gb) });
+        }
+        // 光彩の形も文字のように読めてしまうので、輪郭のくっきりした候補を優先する
+        const ms = Math.max(1e-6, ...cands.map((c) => c.sharp));
+        for (const c of cands) {
+          // 色の解析による候補（縁取りや影の構造を持つ）は、読めていれば優先する
+          const f = c.sc * Math.sqrt(c.sharp / ms) * (c.k === 0 ? (res.structured ? 1.15 : 1.05) : 1);
+          if (!best || f > best.f) best = { ...c, f };
+        }
+        if (!best) continue;
+        // 光の粒などから出た、1文字以下の小さな塊は除く
+        const n = [...best.text].filter((ch) => !/[\s\-‐‑–—―:;・·…‥_~|｜'"`,.。、「」『』()（）]/.test(ch)).length;
+        const g = best.rc.gbox;
+        best.area = (g.x1 - g.x0) * (g.y1 - g.y0);
+        best.n = n;
+        parts.push(best);
       }
+      allParts = parts.slice();
+      const maxA = Math.max(0, ...parts.map((p) => p.area));
+      // 漢字・かなを含むものは1文字でも残す（「一」など）。記号だけの小さな塊は光の粒などとみなして除く
+      const cjk = /[\u3040-\u30FF\u3400-\u9FFF\uF900-\uFAFF]/;
+      parts = parts.filter((p) => p.n >= 2 || cjk.test(p.text) || (p.n >= 1 && p.area >= maxA * 0.15));
+      // 同じ列（横書きなら同じ行）に並ぶ部分は、1つの列・行としてつなげる
+      const v = dir === 'v';
+      const span = (p) => (v ? [p.rc.gbox.x0, p.rc.gbox.x1] : [p.rc.gbox.y0, p.rc.gbox.y1]);
+      const along = (p) => (v ? p.rc.gbox.y0 : p.rc.gbox.x0);
+      const lines = [];
+      for (const p of parts) {
+        const [a0, a1] = span(p);
+        const hit = lines.find((L) => {
+          const ov = Math.min(a1, L.c1) - Math.max(a0, L.c0);
+          return ov > Math.min(a1 - a0, L.c1 - L.c0) * 0.5;
+        });
+        if (hit) { hit.items.push(p); hit.c0 = Math.min(hit.c0, a0); hit.c1 = Math.max(hit.c1, a1); }
+        else lines.push({ c0: a0, c1: a1, items: [p] });
+      }
+      lines.forEach((L) => L.items.sort((p, q) => along(p) - along(q)));
+      if (v) lines.sort((p, q) => q.c1 - p.c1); else lines.sort((p, q) => p.c0 - q.c0);
+      if (!parts.length) parts = null;
+      else parts.lines = lines;
     }
+
+    // 2. 検出できなかった場合は、範囲全体を1つのレイヤーとして扱う
+    let units = null;
+    if (!parts) {
+      try {
+        let best = null, bi = 0;
+        for (let k = 0; k < masks.length; k++) {
+          const G = masks[k];
+          let any = false; for (let i = 0; i < G.length; i++) if (G[i]) { any = true; break; }
+          if (!any) continue;
+          const rc = k === 0 ? res : { ...res, G, lines: findLines(G, res.w, res.h, dir) };
+          const r0 = await recognize(rc, dir, (m) => setStatus(m));
+          const score = scoreOf(r0, k);
+          if (r0.text && (!best || score > best.score)) { best = { ...r0, score }; bi = k; }
+        }
+        if (best) {
+          text = best.text;
+          if (bi > 0) res = refineWithMask(res, masks[bi]);
+        }
+      } catch (e) { console.error(e); }
+      const tl = textLines(text).filter((t) => t.trim());
+      if (tl.length) res.lines = findLines(res.G, res.w, res.h, dir, tl.length);
+      else { ocrFailed = true; text = res.lines.map(() => 'テキスト').join('\n') || 'テキスト'; }
+      units = [{ res, text }];
+    }
+
+    // 消す範囲：すべての列・行の範囲を合わせる
+    const eraseAll = new Uint8Array(W * H);
+    // 文言に入らなかった小さな塊（「一」など）も消しておく。文言を直したときに元の文字と重ならないように
+    const srcs = parts ? (allParts || parts).map((p) => p.rc) : [res];
+    for (const u of srcs) for (let i = 0; i < eraseAll.length; i++) if (u.erase[i]) eraseAll[i] = 1;
 
     if (!bundledLoaded()) {
       await loadBundled(null, (n, t) => setStatus(`フォントを読み込み中… ${n}/${t}`));
     }
     setStatus('フォントを判定中…');
     await frame();
-    const grow = 3;
-    const patch = erasePatch(r, res.erase, grow);
-    const made = [];
-    for (const u of units) {
-      const rank = fonts.length ? rankFonts(u.res, u.text, fonts) : [];
-      const def = rank.length ? rank[0].def : { id: 'generic', label: '標準', family: 'sans-serif', weight: 400, cat: '' };
-      const fit = fitLayer(u.res, u.text, def, { x: r.x, y: r.y });
-      const layer = {
-        id: nextId++,
-        ...fit,
-        fontId: def.id,
-        fill: JSON.parse(JSON.stringify(u.res.fill)),
-        strokes: JSON.parse(JSON.stringify(u.res.strokes)),
-        shadow: { strength: 1, ...(u.res.shadow || { enabled: false, color: '#000000', dx: 3, dy: 3, blur: 0 }) },
-        erase: $('#optErase').checked,
-        rect: r,
-        res: u.res,
-        patch,
-        rank: rank.slice(0, 6).map((x) => ({ id: x.def.id, label: x.def.label, cat: x.def.cat, score: x.score })),
-      };
-      if (u.res.fill.model) layer.fill.model = u.res.fill.model;
-      adjustGradient(layer);
-      state.layers.push(layer);
-      made.push({ layer, def });
+    const patch = erasePatch(r, eraseAll, 3);
+
+    // 2. 装飾・フォント・サイズは、一番大きい列・行から1組だけ読み取って全体に使う
+    let main, mainText, allText, layerRes;
+    if (parts) {
+      const big = parts.reduce((p, q) => (q.area > p.area ? q : p));
+      main = big.rc; mainText = big.text;
+      allText = parts.lines.map((L) => L.items.map((p) => p.text).join('')).join('\n');
+    } else {
+      main = units[0].res; mainText = units[0].text; allText = units[0].text;
     }
+    const rank = fonts.length ? rankFonts(main, mainText, fonts) : [];
+    const def = rank.length ? rank[0].def : { id: 'generic', label: '標準', family: 'sans-serif', weight: 400, cat: '' };
+    const fitMain = fitLayer(main, mainText, def, { x: r.x, y: r.y });
+    let geom = fitMain;
+    if (parts && parts.length > 1) {
+      // 行間：列・行の中心の間隔の中央値（1列だけなら主な部分の値のまま）
+      const cs = parts.lines.map((L) => (L.c0 + L.c1) / 2);
+      const d = [];
+      for (let i = 1; i < cs.length; i++) d.push(Math.abs(cs[i] - cs[i - 1]));
+      d.sort((p, q) => p - q);
+      const lh = d.length ? Math.max(0.8, Math.round((d[d.length >> 1] / fitMain.size) * 100) / 100) : fitMain.lineHeight;
+      geom = { ...fitMain, text: allText, lineHeight: lh };
+      // 大きさの違う文字が混ざっていても全体が元の範囲に収まるよう、各列・行の長さと比べてサイズを縮める
+      let k = 1;
+      for (const L of parts.lines) {
+        const t = L.items.map((p) => p.text).join('');
+        const obs = dir === 'v'
+          ? Math.max(...L.items.map((p) => p.rc.gbox.y1)) - Math.min(...L.items.map((p) => p.rc.gbox.y0))
+          : Math.max(...L.items.map((p) => p.rc.gbox.x1)) - Math.min(...L.items.map((p) => p.rc.gbox.x0));
+        const mm = measureInk({ ...geom, text: t, x: 0, y: 0, fill: { type: 'solid', color: '#000' } });
+        if (!mm) continue;
+        const len = dir === 'v' ? mm.y1 - mm.y0 : mm.x1 - mm.x0;
+        if (len > 0) k = Math.min(k, obs / len);
+      }
+      if (k < 0.98) {
+        geom.size = Math.round(geom.size * k * 10) / 10;
+        geom.spacing = Math.round(geom.spacing * k * 10) / 10;
+        geom.lineHeight = Math.round((geom.lineHeight / k) * 100) / 100;
+      }
+      // 位置：全体の文字の外接矩形の中心を、元の文字全体の中心に合わせる
+      const U = parts.reduce((u, p) => ({ x0: Math.min(u.x0, p.rc.gbox.x0), y0: Math.min(u.y0, p.rc.gbox.y0), x1: Math.max(u.x1, p.rc.gbox.x1), y1: Math.max(u.y1, p.rc.gbox.y1) }), { x0: W, y0: H, x1: 0, y1: 0 });
+      const m = measureInk({ ...geom, x: 0, y: 0, fill: { type: 'solid', color: '#000' } });
+      if (m) {
+        geom.x = Math.round((r.x + (U.x0 + U.x1) / 2 - (m.x0 + m.x1) / 2) * 10) / 10;
+        geom.y = Math.round((r.y + (U.y0 + U.y1) / 2 - (m.y0 + m.y1) / 2) * 10) / 10;
+      }
+    }
+    // 再判定・再計算用：すべての列・行の文字の形を合わせたもの
+    if (parts && parts.length > 1) {
+      const GU = new Uint8Array(W * H);
+      for (const p of parts) for (let i = 0; i < GU.length; i++) if (p.rc.G[i]) GU[i] = 1;
+      layerRes = { ...main, G: GU, gbox: bboxOf(GU), lines: findLines(GU, W, H, dir, parts.lines.length) };
+    } else layerRes = main;
+    const layer = {
+      id: nextId++,
+      ...geom,
+      text: allText,
+      fontId: def.id,
+      fill: JSON.parse(JSON.stringify(main.fill)),
+      strokes: JSON.parse(JSON.stringify(main.strokes)),
+      shadow: { strength: 1, ...(main.shadow || { enabled: false, color: '#000000', dx: 3, dy: 3, blur: 0 }) },
+      erase: $('#optErase').checked,
+      rect: r,
+      res: layerRes,
+      patch,
+      rank: rank.slice(0, 6).map((x) => ({ id: x.def.id, label: x.def.label, cat: x.def.cat, score: x.score })),
+    };
+    if (main.fill.model) layer.fill.model = main.fill.model;
+    adjustGradient(layer);
+    state.layers.push(layer);
+    const made = [{ layer, def }];
     state.sel = null;
     $('#selbar').hidden = true;
     rebuildBase();
     selectLayer(made[0].layer);
     renderLayerList();
-    const layer = made[0].layer, def = made[0].def;
+    // 結果の表示
     const nStroke = layer.strokes.filter((s) => s.enabled).length;
     const info = [
       layer.fill.type === 'linear' ? 'グラデ' : '単色',
@@ -461,7 +572,7 @@ async function analyze() {
       layer.shadow.enabled ? (layer.shadow.blur ? '影（ぼかし）' : '影') : '影なし',
       def.label,
     ];
-    setStatus(info.join('／') + (made.length > 1 ? `／大きさ別に${made.length}レイヤー` : '') + (ocrFailed ? '\n文言を認識できなかった' : ''));
+    setStatus(info.join('／') + (ocrFailed ? '\n文言を認識できなかった' : ''));
   } catch (e) {
     console.error(e);
     setStatus('エラー：' + e.message, true);
