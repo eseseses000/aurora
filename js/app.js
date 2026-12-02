@@ -1,7 +1,7 @@
 import { analyzeRegion, inpaint, findLines, gradientEndpoints, localContrastMasks, refineWithMask, maskFill, edgeSharpness } from './analyze.js';
 import { detectFonts, rankFonts, fitLayer, measureInk, BUNDLED, registerBundled, loadBundled, bundledLoaded } from './fonts.js';
 
-const APP_VERSION = 'v9'; // sw.js の VERSION と合わせる
+const APP_VERSION = 'v10'; // sw.js の VERSION と合わせる
 import { recognize, warmUp, detect } from './ocr.js';
 import { drawLayer, hitLayer, layerCorners, textLines, layoutGlyphs } from './render.js';
 
@@ -12,6 +12,7 @@ const MAX_SIDE = 2560;
 const state = {
   orig: null, base: null, comp: null, w: 0, h: 0,
   layers: [], cur: null, mode: 'pan', zoom: 1, sel: null, dir: 'v', dirty: true,
+  placeholder: false, guides: null,
 };
 let fonts = [];
 let nextId = 1;
@@ -68,46 +69,21 @@ $('#file').addEventListener('change', async (e) => {
   try {
     const c = await loadImageFile(f);
     if (state.orig) pushHistory();
-    state.layers = []; state.cur = null;
-    setImage(c);
+    if (tab === 'edit') {
+      // 編集：文字レイヤーは残したまま、新しい画像の大きさに合わせて配置し直す
+      const moved = state.orig ? remapLayers(state.layers, state.w, state.h, c.width, c.height) : [];
+      setImage(c);
+      state.layers = moved;
+      state.cur = moved.find((l) => state.cur && l.id === state.cur.id) || moved[moved.length - 1] || null;
+      state.placeholder = false;
+      setMode('move');
+    } else {
+      state.layers = []; state.cur = null;
+      setImage(c);
+      setMode('select');
+    }
     rebuildBase();
     applyZoom();
-    setMode('select');
-    renderLayerList();
-    showEditor();
-    setStatus('');
-  } catch (err) {
-    console.error(err);
-    setStatus('画像を読み込めなかった', true);
-  }
-});
-
-// 文字レイヤーを別の画像に移す
-$('#fileB').addEventListener('change', async (e) => {
-  const f = e.target.files[0];
-  e.target.value = '';
-  if (!f || !state.layers.length) return;
-  try {
-    const c = await loadImageFile(f);
-    pushHistory();
-    const aw = state.w, ah = state.h;
-    const k = Math.min(c.width / aw, c.height / ah);
-    const moved = state.layers.map((l) => {
-      const b = layoutGlyphs(l).bounds;
-      const cx = l.x + (b.x0 + b.x1) / 2, cy = l.y + (b.y0 + b.y1) / 2;
-      const n = scaleLayer(l, k);
-      const nb = layoutGlyphs(n).bounds;
-      n.x = Math.round((cx / aw * c.width - (nb.x0 + nb.x1) / 2) * 2) / 2;
-      n.y = Math.round((cy / ah * c.height - (nb.y0 + nb.y1) / 2) * 2) / 2;
-      n.erase = false; n.patch = null; n.res = null; n.rect = null;
-      return n;
-    });
-    setImage(c);
-    state.layers = moved;
-    state.cur = moved[moved.length - 1] || null;
-    rebuildBase();
-    applyZoom();
-    setMode('move');
     renderLayerList();
     showEditor();
     setStatus('');
@@ -118,6 +94,19 @@ $('#fileB').addEventListener('change', async (e) => {
 });
 
 const r2 = (v) => Math.round(v * 2) / 2;
+// レイヤーを、大きさ (aw, ah) の画像から (bw, bh) の画像へ、相対位置と相対サイズを保って移す
+function remapLayers(list, aw, ah, bw, bh) {
+  const k = Math.min(bw / aw, bh / ah);
+  return list.map((l) => {
+    const b = layoutGlyphs(l).bounds;
+    const cx = l.x + (b.x0 + b.x1) / 2, cy = l.y + (b.y0 + b.y1) / 2;
+    const n = scaleLayer(l, k);
+    const nb = layoutGlyphs(n).bounds;
+    n.x = r2((cx / aw) * bw - (nb.x0 + nb.x1) / 2);
+    n.y = r2((cy / ah) * bh - (nb.y0 + nb.y1) / 2);
+    return n;
+  });
+}
 function scaleLayer(l, k) {
   const n = JSON.parse(JSON.stringify({ ...l, res: null, patch: null }));
   n.id = l.id;
@@ -151,7 +140,7 @@ function cloneLayer(l) {
   return { ...JSON.parse(JSON.stringify(rest)), res, patch, fill: { ...JSON.parse(JSON.stringify(l.fill)), model: l.fill && l.fill.model } };
 }
 function snapshot() {
-  return { layers: state.layers.map(cloneLayer), curId: state.cur ? state.cur.id : null, orig: state.orig };
+  return { layers: state.layers.map(cloneLayer), curId: state.cur ? state.cur.id : null, orig: state.orig, placeholder: state.placeholder };
 }
 function pushHistory() {
   if (!state.orig) return;
@@ -161,7 +150,7 @@ function pushHistory() {
   updateUndoButtons();
 }
 function restore(snap) {
-  if (snap.orig !== state.orig) { setImage(snap.orig); applyZoom(); }
+  if (snap.orig !== state.orig) { setImage(snap.orig); state.placeholder = !!snap.placeholder; applyZoom(); }
   state.layers = snap.layers.map(cloneLayer);
   state.cur = state.layers.find((l) => l.id === snap.curId) || null;
   rebuildBase();
@@ -192,6 +181,184 @@ function pushHistoryForEdit() {
   clearTimeout(editBurst);
   editBurst = setTimeout(() => { editBurst = null; }, 800);
 }
+
+
+// ---------- 抽出／編集の切り替え ----------
+// 2つの画面は、それぞれ別の画像・レイヤー・履歴を持つ
+const DOC_KEYS = ['orig', 'base', 'comp', 'w', 'h', 'layers', 'cur', 'zoom', 'sel', 'mode', 'placeholder'];
+const docs = { extract: null, edit: null };
+const histories = { extract: { undo: [], redo: [] }, edit: { undo: [], redo: [] } };
+let tab = 'extract';
+function blankDoc(t) {
+  return { orig: null, base: null, comp: null, w: 0, h: 0, layers: [], cur: null, zoom: 1, sel: null, mode: t === 'edit' ? 'move' : 'pan', placeholder: false };
+}
+function docFromCanvas(c, t) {
+  const d = blankDoc(t);
+  d.orig = c; d.w = c.width; d.h = c.height;
+  d.base = document.createElement('canvas'); d.base.width = c.width; d.base.height = c.height;
+  d.comp = document.createElement('canvas'); d.comp.width = c.width; d.comp.height = c.height;
+  return d;
+}
+function switchTab(t) {
+  if (t === tab) return;
+  docs[tab] = Object.fromEntries(DOC_KEYS.map((k) => [k, state[k]]));
+  histories[tab] = { undo: history.undo, redo: history.redo };
+  tab = t;
+  history.undo = histories[t].undo; history.redo = histories[t].redo;
+  document.body.dataset.tab = t;
+  $$('#tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === t));
+  Object.assign(state, docs[t] || blankDoc(t));
+  state.guides = null;
+  drag = null; pts.clear();
+  $('#placeholder').textContent = t === 'edit' ? '載せる画像を開く' : '画像を開く';
+  if (state.orig) {
+    view.width = state.w; view.height = state.h;
+    $('#placeholder').hidden = true;
+    rebuildBase();
+  } else {
+    view.width = 10; view.height = 10;
+    view.style.width = '0px'; view.style.height = '0px';
+    $('#placeholder').hidden = false;
+  }
+  $('#btnSave').disabled = !state.orig;
+  $('#selbar').hidden = true;
+  setMode(t === 'edit' && state.mode === 'select' ? 'move' : state.mode);
+  applyZoom();
+  renderLayerList();
+  showEditor();
+  updateUndoButtons();
+  setStatus('');
+}
+$$('#tabs button').forEach((b) => (b.onclick = () => switchTab(b.dataset.tab)));
+
+// 抽出したレイヤーを編集画面へ送る
+function sendToEdit(list) {
+  if (!list.length || !state.orig) return;
+  let d = docs.edit;
+  if (!d || !d.orig) {
+    // 載せる画像がまだないときは、抽出元と同じ大きさの透明なキャンバスに置いておく
+    const c = document.createElement('canvas');
+    c.width = state.w; c.height = state.h;
+    d = docFromCanvas(c, 'edit');
+    d.placeholder = true;
+  }
+  const copies = list.map((l) => {
+    const n = cloneLayer(l);
+    n.id = nextId++;
+    n.erase = false; n.patch = null; n.res = null; n.rect = null; n.hidden = false;
+    return n;
+  });
+  const placed = remapLayers(copies, state.w, state.h, d.w, d.h);
+  const h = histories.edit;
+  h.undo.push({ layers: d.layers.map(cloneLayer), curId: d.cur ? d.cur.id : null, orig: d.orig });
+  h.redo = [];
+  d.layers = d.layers.concat(placed);
+  d.cur = placed[placed.length - 1];
+  docs.edit = d;
+  setStatus(`編集画面へ${placed.length}件送った`);
+}
+$('#btnSend').onclick = () => { if (state.cur) sendToEdit([state.cur]); };
+$('#btnSendAll').onclick = () => sendToEdit(state.layers);
+
+// ---------- レイヤーの操作（編集画面） ----------
+function defaultFont() {
+  return fonts.find((f) => /hkg-w6|hkg-w7/.test(f.id)) || fonts.find((f) => !f.bundled) || fonts[0] || { id: 'generic', family: 'sans-serif', weight: 400 };
+}
+$('#btnAddText').onclick = () => {
+  if (!state.orig) {
+    // 画像がなければ、縦長の透明なキャンバスを用意する
+    const c = document.createElement('canvas');
+    c.width = 1080; c.height = 1440;
+    setImage(c);
+    state.placeholder = true;
+    state.layers = [];
+    rebuildBase();
+    applyZoom();
+  }
+  pushHistory();
+  const f = defaultFont();
+  const size = Math.round(Math.min(state.w, state.h) / 10);
+  const l = {
+    id: nextId++, text: 'テキスト', dir: state.dir, family: f.family, weight: f.weight, fontId: f.id,
+    size, spacing: 0, lineHeight: 1.2, x: 0, y: 0, rotation: 0,
+    fill: { type: 'solid', color: '#ffffff', color2: '#ffffff', angle: 90, scope: 'block' },
+    strokes: [{ enabled: true, color: '#000000', width: Math.max(2, Math.round(size / 12)) }, { enabled: false, color: '#ffffff', width: 4 }],
+    shadow: { enabled: false, color: '#000000', dx: 3, dy: 3, blur: 0, strength: 1 },
+    erase: false, patch: null, res: null, rect: null,
+  };
+  if (styleClip) applyStyle(l, styleClip);
+  const b = layoutGlyphs(l).bounds;
+  l.x = r2(state.w / 2 - (b.x0 + b.x1) / 2);
+  l.y = r2(state.h / 2 - (b.y0 + b.y1) / 2);
+  state.layers.push(l);
+  setMode('move');
+  selectLayer(l);
+  markDirty();
+};
+$('#btnDup').onclick = () => {
+  const l = state.cur;
+  if (!l) return;
+  pushHistory();
+  const n = cloneLayer(l);
+  n.id = nextId++;
+  n.x = r2(l.x + 20); n.y = r2(l.y + 20);
+  state.layers.splice(state.layers.indexOf(l) + 1, 0, n);
+  selectLayer(n);
+  markDirty();
+};
+function moveZ(d) {
+  const l = state.cur;
+  if (!l) return;
+  const i = state.layers.indexOf(l), j = i + d;
+  if (j < 0 || j >= state.layers.length) return;
+  pushHistory();
+  state.layers.splice(i, 1);
+  state.layers.splice(j, 0, l);
+  renderLayerList();
+  markDirty();
+}
+$('#btnFront').onclick = () => moveZ(1);
+$('#btnBack').onclick = () => moveZ(-1);
+$('#btnHide').onclick = () => {
+  const l = state.cur;
+  if (!l) return;
+  pushHistory();
+  l.hidden = !l.hidden;
+  renderLayerList();
+  markDirty();
+};
+
+// ---------- 装飾のコピー・貼り付け ----------
+let styleClip = null;
+try { styleClip = JSON.parse(localStorage.getItem('aurora.style') || 'null'); } catch (_) { styleClip = null; }
+function applyStyle(l, st) {
+  l.fontId = st.fontId; l.family = st.family; l.weight = st.weight;
+  l.fill = JSON.parse(JSON.stringify(st.fill));
+  l.strokes = JSON.parse(JSON.stringify(st.strokes));
+  l.shadow = JSON.parse(JSON.stringify(st.shadow));
+  l.lineHeight = st.lineHeight;
+}
+$('#btnCopyStyle').onclick = () => {
+  const l = state.cur;
+  if (!l) return;
+  const { model, ...fill } = l.fill || {};
+  styleClip = { fontId: l.fontId, family: l.family, weight: l.weight, fill, strokes: l.strokes, shadow: l.shadow, lineHeight: l.lineHeight };
+  try { localStorage.setItem('aurora.style', JSON.stringify(styleClip)); } catch (_) { /* 保存できなくても続ける */ }
+  updateStyleButtons();
+  setStatus('装飾をコピーした');
+};
+$('#btnPasteStyle').onclick = () => {
+  const l = state.cur;
+  if (!l || !styleClip) return;
+  pushHistory();
+  applyStyle(l, styleClip);
+  const f = fonts.find((x) => x.id === l.fontId);
+  if (f && f.bundled) loadBundled(f.id).then(markDirtyAll);
+  showEditor();
+  markDirty();
+  setStatus('装飾を貼り付けた');
+};
+function updateStyleButtons() { $('#btnPasteStyle').disabled = !styleClip; }
 
 // ---------- 表示 ----------
 function fitScale() {
@@ -250,6 +417,15 @@ function requestRender() {
   rafPending = true;
   requestAnimationFrame(() => { rafPending = false; render(); });
 }
+function handles(l) {
+  const c = layerCorners(l);
+  const cx = (c[0][0] + c[2][0]) / 2, cy = (c[0][1] + c[2][1]) / 2;
+  const topMid = [(c[0][0] + c[1][0]) / 2, (c[0][1] + c[1][1]) / 2];
+  let nx = topMid[0] - cx, ny = topMid[1] - cy;
+  const nl = Math.hypot(nx, ny) || 1;
+  const off = 34 / scale();
+  return { corners: c, topMid, rot: [topMid[0] + (nx / nl) * off, topMid[1] + (ny / nl) * off], center: [cx, cy] };
+}
 function render() {
   if (!state.orig) return;
   if (state.dirty) {
@@ -257,6 +433,7 @@ function render() {
     c.clearRect(0, 0, state.w, state.h);
     c.drawImage(state.base, 0, 0);
     for (const l of state.layers) {
+      if (l.hidden) continue;
       try { drawLayer(c, l); } catch (e) { console.error(e); }
     }
     state.dirty = false;
@@ -293,6 +470,24 @@ function render() {
     p.forEach(([x, y], i) => (i ? vctx.lineTo(x, y) : vctx.moveTo(x, y)));
     vctx.closePath();
     vctx.stroke();
+    if (state.mode === 'move') {
+      // ハンドル：四隅＝拡大縮小、上の丸＝回転
+      const hs = handles(state.cur);
+      vctx.setLineDash([]);
+      vctx.beginPath(); vctx.moveTo(hs.topMid[0], hs.topMid[1]); vctx.lineTo(hs.rot[0], hs.rot[1]); vctx.stroke();
+      const hr = 9 / scale();
+      vctx.fillStyle = '#ffcc4d';
+      vctx.strokeStyle = '#1c1f24';
+      [...hs.corners, hs.rot].forEach(([x, y]) => { vctx.beginPath(); vctx.arc(x, y, hr, 0, Math.PI * 2); vctx.fill(); vctx.stroke(); });
+    }
+    vctx.restore();
+  }
+  if (state.guides) {
+    vctx.save();
+    vctx.strokeStyle = '#ff4fd8';
+    vctx.lineWidth = lw;
+    if (state.guides.x != null) { vctx.beginPath(); vctx.moveTo(state.guides.x, 0); vctx.lineTo(state.guides.x, state.h); vctx.stroke(); }
+    if (state.guides.y != null) { vctx.beginPath(); vctx.moveTo(0, state.guides.y); vctx.lineTo(state.w, state.guides.y); vctx.stroke(); }
     vctx.restore();
   }
 }
@@ -381,7 +576,23 @@ wrapEl.addEventListener('pointerdown', (e) => {
     $('#selbar').hidden = true;
     drag = { type: 'select', prevSel };
   } else if (state.mode === 'move') {
-    const hit = [...state.layers].reverse().find((l) => hitLayer(l, p.x, p.y));
+    const tol = 24 / scale();
+    if (state.cur) {
+      const hs = handles(state.cur);
+      const l = state.cur;
+      if (Math.hypot(p.x - hs.rot[0], p.y - hs.rot[1]) <= tol) {
+        pushHistory();
+        drag = { type: 'rotate', c: hs.center, a0: Math.atan2(p.y - hs.center[1], p.x - hs.center[0]), r0: l.rotation || 0 };
+        return;
+      }
+      if (hs.corners.some(([x, y]) => Math.hypot(p.x - x, p.y - y) <= tol)) {
+        pushHistory();
+        drag = { type: 'scale', c: hs.center, d0: Math.hypot(p.x - hs.center[0], p.y - hs.center[1]) || 1,
+          src: JSON.parse(JSON.stringify({ ...l, res: null, patch: null })) };
+        return;
+      }
+    }
+    const hit = [...state.layers].reverse().find((l) => !l.hidden && hitLayer(l, p.x, p.y));
     if (hit) {
       selectLayer(hit);
       drag = { type: 'move', sx: p.x, sy: p.y, lx: hit.x, ly: hit.y, saved: false };
@@ -422,14 +633,42 @@ wrapEl.addEventListener('pointermove', (e) => {
   }
   else if (drag.type === 'move' && state.cur) {
     if (!drag.saved) { pushHistory(); drag.saved = true; }
-    state.cur.x = r2(drag.lx + p.x - drag.sx);
-    state.cur.y = r2(drag.ly + p.y - drag.sy);
+    const l = state.cur;
+    l.x = r2(drag.lx + p.x - drag.sx);
+    l.y = r2(drag.ly + p.y - drag.sy);
+    // 画像の中央に近づいたら吸着させる
+    const b = layoutGlyphs(l).bounds;
+    const cx = l.x + (b.x0 + b.x1) / 2, cy = l.y + (b.y0 + b.y1) / 2;
+    const snap = 10 / scale();
+    state.guides = {};
+    if (Math.abs(cx - state.w / 2) < snap) { l.x = r2(l.x + state.w / 2 - cx); state.guides.x = state.w / 2; }
+    if (Math.abs(cy - state.h / 2) < snap) { l.y = r2(l.y + state.h / 2 - cy); state.guides.y = state.h / 2; }
     syncEditor(['x', 'y']);
+    markDirty();
+  } else if (drag.type === 'scale' && state.cur) {
+    const k = Math.max(0.05, Math.hypot(p.x - drag.c[0], p.y - drag.c[1]) / drag.d0);
+    const n = scaleLayer(drag.src, k);
+    const nb = layoutGlyphs(n).bounds;
+    const l = state.cur;
+    Object.assign(l, { size: n.size, spacing: n.spacing, strokes: n.strokes, shadow: n.shadow });
+    l.x = r2(drag.c[0] - (nb.x0 + nb.x1) / 2);
+    l.y = r2(drag.c[1] - (nb.y0 + nb.y1) / 2);
+    syncEditor();
+    markDirty();
+  } else if (drag.type === 'rotate' && state.cur) {
+    let deg = drag.r0 + ((Math.atan2(p.y - drag.c[1], p.x - drag.c[0]) - drag.a0) * 180) / Math.PI;
+    deg = ((deg + 540) % 360) - 180;
+    // 0度・90度などの近くでは吸着させる
+    const near = Math.round(deg / 90) * 90;
+    if (Math.abs(deg - near) < 3) deg = near;
+    state.cur.rotation = Math.round(deg * 2) / 2;
+    syncEditor(['rotation']);
     markDirty();
   }
 });
 const endDrag = (e) => {
   pts.delete(e.pointerId);
+  if (state.guides) { state.guides = null; requestRender(); }
   if (drag && (drag.type === 'select' || drag.type === 'moveSel') && state.sel) {
     const r = normRect(state.sel);
     if (r.w >= 8 && r.h >= 8) $('#selbar').hidden = false;
@@ -756,12 +995,20 @@ function statusLabel(s) {
 
 // ---------- レイヤー一覧 ----------
 function renderLayerList() {
-  $('#lblB').setAttribute('aria-disabled', state.layers.length ? 'false' : 'true');
+  const has = !!state.cur;
+  $('#btnSend').disabled = !has;
+  $('#btnSendAll').disabled = !state.layers.length;
+  ['#btnDup', '#btnFront', '#btnBack', '#btnHide'].forEach((id) => ($(id).disabled = !has));
+  $('#btnHide').textContent = has && state.cur.hidden ? '表示する' : '非表示';
+  updateStyleButtons();
   const box = $('#layers');
   box.innerHTML = '';
-  state.layers.forEach((l) => {
+  // 編集画面では、前面のレイヤーを先頭に並べる
+  const list = tab === 'edit' ? [...state.layers].reverse() : state.layers;
+  list.forEach((l) => {
     const b = document.createElement('button');
-    b.textContent = (l.text || '').replace(/\n/g, ' ') || '（空）';
+    b.textContent = (l.hidden ? '（非表示）' : '') + ((l.text || '').replace(/\n/g, ' ') || '（空）');
+    if (l.hidden) b.style.opacity = '0.5';
     b.classList.toggle('on', l === state.cur);
     b.onclick = () => selectLayer(l);
     box.appendChild(b);
@@ -965,4 +1212,4 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
 }
 
 // テスト用に公開
-window.__aurora = { state, analyze, setMode, get fonts() { return fonts; } };
+window.__aurora = { state, analyze, setMode, handles, get fonts() { return fonts; } };
