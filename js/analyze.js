@@ -648,14 +648,25 @@ export function analyzeRegion(img, opts = {}) {
   // 外周の色＝背景
   const ring = Math.max(2, Math.round(Math.min(w, h) * 0.03));
   const ringCnt = new Float64Array(K), allCnt = new Float64Array(K);
+  const side = [0, 1, 2, 3].map(() => new Float64Array(K)), sideTot = [0, 0, 0, 0];
   let ringTotal = 0;
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
     const k = labels[y * w + x];
     allCnt[k]++;
     if (x < ring || y < ring || x >= w - ring || y >= h - ring) { ringCnt[k]++; ringTotal++; }
+    const sd = [y < ring, x >= w - ring, y >= h - ring, x < ring];
+    for (let j = 0; j < 4; j++) if (sd[j]) { side[j][k]++; sideTot[j]++; }
   }
-  const isBg = centers.map((_, k) => ringCnt[k] / ringTotal >= 0.06);
-  if (globalThis.DEBUG) console.log('clusters', centers.map((c, k) => [labHex(c), allCnt[k], (ringCnt[k] / ringTotal).toFixed(3), isBg[k]]));
+  // 外周に現れる色を背景とする。ただし外周の1辺だけに偏って現れる少量の色は、
+  // 範囲の端にかかった隣の文字とみなして背景にしない
+  const isBg = centers.map((_, k) => {
+    const share = ringCnt[k] / ringTotal;
+    if (share < 0.06) return false;
+    const maxSide = Math.max(...[0, 1, 2, 3].map((j) => side[j][k]));
+    const oneSided = ringCnt[k] && maxSide / ringCnt[k] >= 0.9;
+    return !(oneSided && share < 0.15 && allCnt[k] < N * 0.12);
+  });
+  if (globalThis.DEBUG) console.log('clusters', JSON.stringify(centers.map((c, k) => [labHex(c), allCnt[k], (ringCnt[k] / ringTotal).toFixed(3), isBg[k], [0, 1, 2, 3].map((j) => side[j][k])])));
   if (isBg.every((b) => b)) {
     // すべて背景扱いになった場合は外周比率が最も低いものを文字とみなす
     let mi = 0; for (let k = 1; k < K; k++) if (ringCnt[k] / allCnt[k] < ringCnt[mi] / allCnt[mi]) mi = k;
@@ -815,6 +826,18 @@ export function analyzeRegion(img, opts = {}) {
       break;
     }
   }
+  // 末尾の帯が、それより外側の2つの帯の中間色なら除く（JPEGの色にじみなど）
+  while (bands.length >= 3) {
+    const last = bands[bands.length - 1];
+    const prev = bands.slice(0, -1);
+    let blend = false;
+    for (let i = 0; i < prev.length && !blend; i++) for (let j = i + 1; j < prev.length && !blend; j++) {
+      const r = distToSeg(last.col, prev[i].col, prev[j].col);
+      if (r.len > 20 && r.t > 0.1 && r.t < 0.9 && r.d < r.len * 0.2 + 6) blend = true;
+    }
+    if (!blend) break;
+    bands.pop();
+  }
   // 塗りの帯が極端に小さい場合は1つ前に統合
   while (bands.length > 1 && bands[bands.length - 1].n < coreN * 0.01) {
     const last = bands.pop();
@@ -900,7 +923,7 @@ export function analyzeRegion(img, opts = {}) {
   for (let i = 0; i < N; i++) erase[i] = conn[i] && !(softHalo && softHalo[i]) ? 0 : 1;
 
   return {
-    w, h, dir, G, gbox, lines, fill, strokes, shadow, fillIsBg,
+    img, w, h, dir, G, gbox, lines, fill, strokes, shadow, fillIsBg,
     bg: labHex(bgLab), strokeTotal, erase,
   };
 }

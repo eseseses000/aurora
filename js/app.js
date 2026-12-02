@@ -1,6 +1,6 @@
-import { analyzeRegion, makeOcrCanvas, inpaint, findLines, gradientEndpoints } from './analyze.js';
+import { analyzeRegion, inpaint, findLines, gradientEndpoints } from './analyze.js';
 import { detectFonts, rankFonts, fitLayer } from './fonts.js';
-import { recognize } from './ocr.js';
+import { recognize, warmUp } from './ocr.js';
 import { drawLayer, hitLayer, layerCorners, textLines, layoutGlyphs } from './render.js';
 
 const $ = (s) => document.querySelector(s);
@@ -17,6 +17,8 @@ let nextId = 1;
 const view = $('#view');
 const vctx = view.getContext('2d');
 const stage = $('#stage');
+const wrapEl = $('#wrap');
+const PAD = 28; // 画像の周りの余白（CSS px）
 
 function setStatus(msg, err = false) {
   const el = $('#status');
@@ -132,8 +134,8 @@ function rebuildBase() {
 
 // ---------- 表示 ----------
 function fitScale() {
-  const sw = stage.clientWidth - 2, sh = stage.clientHeight - 2;
-  return Math.min(sw / state.w, sh / state.h);
+  const sw = stage.clientWidth - 2 - PAD * 2, sh = stage.clientHeight - 2 - PAD * 2;
+  return Math.max(0.01, Math.min(sw / state.w, sh / state.h));
 }
 function scale() { return fitScale() * state.zoom; }
 function applyZoom() {
@@ -156,6 +158,7 @@ function zoomBy(f) {
   stage.scrollTop = cy * scale() - stage.clientHeight / 2;
 }
 window.addEventListener('resize', applyZoom);
+if (window.ResizeObserver) new ResizeObserver(() => applyZoom()).observe(stage);
 
 let rafPending = false;
 function requestRender() {
@@ -186,6 +189,14 @@ function render() {
     vctx.fillStyle = 'rgba(111,179,255,0.12)';
     vctx.fillRect(r.x, r.y, r.w, r.h);
     vctx.strokeRect(r.x, r.y, r.w, r.h);
+    if (!drag) {
+      vctx.setLineDash([]);
+      vctx.fillStyle = '#6fb3ff';
+      const hr = 9 / scale();
+      [[r.x, r.y], [r.x + r.w, r.y], [r.x + r.w, r.y + r.h], [r.x, r.y + r.h]].forEach(([x, y]) => {
+        vctx.beginPath(); vctx.arc(x, y, hr, 0, Math.PI * 2); vctx.fill();
+      });
+    }
     vctx.restore();
   }
   if (state.cur && state.mode !== 'select') {
@@ -217,9 +228,11 @@ $$('#dirSel button').forEach((b) => (b.onclick = () => {
   $$('#dirSel button').forEach((x) => x.classList.toggle('on', x === b));
 }));
 
-function toImage(e) {
+function toImage(e, clamp = false) {
   const r = view.getBoundingClientRect();
-  return { x: (e.clientX - r.left) * (state.w / r.width), y: (e.clientY - r.top) * (state.h / r.height) };
+  let x = (e.clientX - r.left) * (state.w / r.width), y = (e.clientY - r.top) * (state.h / r.height);
+  if (clamp) { x = Math.max(0, Math.min(state.w, x)); y = Math.max(0, Math.min(state.h, y)); }
+  return { x, y };
 }
 function normRect(s) {
   const x0 = Math.max(0, Math.min(s.x0, s.x1)), y0 = Math.max(0, Math.min(s.y0, s.y1));
@@ -233,10 +246,10 @@ function pinchInfo() {
   const [a, b] = [...pts.values()];
   return { d: Math.hypot(a.x - b.x, a.y - b.y) || 1 };
 }
-view.addEventListener('pointerdown', (e) => {
+wrapEl.addEventListener('pointerdown', (e) => {
   if (!state.orig || state.mode === 'pan') return;
   e.preventDefault();
-  try { view.setPointerCapture(e.pointerId); } catch (_) { /* 無視 */ }
+  try { wrapEl.setPointerCapture(e.pointerId); } catch (_) { /* 無視 */ }
   pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
   const p = toImage(e);
   if (state.mode === 'move' && pts.size === 2 && state.cur) {
@@ -249,7 +262,27 @@ view.addEventListener('pointerdown', (e) => {
   }
   if (pts.size > 1) return;
   if (state.mode === 'select') {
-    state.sel = { x0: p.x, y0: p.y, x1: p.x, y1: p.y };
+    const q = toImage(e, true);
+    const tol = 26 / scale();
+    if (state.sel) {
+      const r = normRect(state.sel);
+      const corners = [[r.x, r.y], [r.x + r.w, r.y], [r.x + r.w, r.y + r.h], [r.x, r.y + r.h]];
+      const ci = corners.findIndex(([cx, cy]) => Math.hypot(p.x - cx, p.y - cy) <= tol);
+      if (ci >= 0) {
+        // 四隅のハンドル：反対側の角を固定して大きさを変える
+        const [fx, fy] = corners[(ci + 2) % 4];
+        state.sel = { x0: fx, y0: fy, x1: q.x, y1: q.y };
+        drag = { type: 'select' };
+        $('#selbar').hidden = true;
+        requestRender();
+        return;
+      }
+      if (p.x > r.x && p.x < r.x + r.w && p.y > r.y && p.y < r.y + r.h) {
+        drag = { type: 'moveSel', sx: p.x, sy: p.y, r };
+        return;
+      }
+    }
+    state.sel = { x0: q.x, y0: q.y, x1: q.x, y1: q.y };
     $('#selbar').hidden = true;
     drag = { type: 'select' };
   } else if (state.mode === 'move') {
@@ -261,7 +294,7 @@ view.addEventListener('pointerdown', (e) => {
   }
   requestRender();
 });
-view.addEventListener('pointermove', (e) => {
+wrapEl.addEventListener('pointermove', (e) => {
   if (pts.has(e.pointerId)) pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
   if (!drag) return;
   if (drag.type === 'pinch') {
@@ -278,7 +311,14 @@ view.addEventListener('pointermove', (e) => {
     return;
   }
   const p = toImage(e);
-  if (drag.type === 'select') { state.sel.x1 = p.x; state.sel.y1 = p.y; requestRender(); }
+  if (drag.type === 'select') { const q = toImage(e, true); state.sel.x1 = q.x; state.sel.y1 = q.y; requestRender(); }
+  else if (drag.type === 'moveSel') {
+    const r = drag.r;
+    const dx = Math.max(-r.x, Math.min(state.w - r.x - r.w, p.x - drag.sx));
+    const dy = Math.max(-r.y, Math.min(state.h - r.y - r.h, p.y - drag.sy));
+    state.sel = { x0: r.x + dx, y0: r.y + dy, x1: r.x + r.w + dx, y1: r.y + r.h + dy };
+    requestRender();
+  }
   else if (drag.type === 'move' && state.cur) {
     state.cur.x = r2(drag.lx + p.x - drag.sx);
     state.cur.y = r2(drag.ly + p.y - drag.sy);
@@ -288,17 +328,19 @@ view.addEventListener('pointermove', (e) => {
 });
 const endDrag = (e) => {
   pts.delete(e.pointerId);
-  if (drag && drag.type === 'select') {
+  if (drag && (drag.type === 'select' || drag.type === 'moveSel')) {
     const r = normRect(state.sel);
     if (r.w >= 8 && r.h >= 8) $('#selbar').hidden = false;
     else state.sel = null;
+    drag = null;
     requestRender();
   }
   if (drag && drag.type === 'pinch' && pts.size > 0) { drag = null; return; }
   drag = null;
 };
-view.addEventListener('pointerup', endDrag);
-view.addEventListener('pointercancel', endDrag);
+wrapEl.addEventListener('pointerup', endDrag);
+wrapEl.addEventListener('pointercancel', endDrag);
+document.addEventListener('gesturestart', (e) => { if (state.mode !== 'pan') e.preventDefault(); });
 
 $('#btnCancelSel').onclick = () => { state.sel = null; $('#selbar').hidden = true; requestRender(); };
 
@@ -321,13 +363,8 @@ async function analyze() {
     await frame();
     let text = '';
     try {
-      // 2通りの大きさで認識して、確信度の高いほうを採用する
-      const prog = (m) => {
-        if (m.status && typeof m.progress === 'number') setStatus(`文字を認識中… ${Math.round(m.progress * 100)}%`);
-      };
-      const a = await recognize(makeOcrCanvas(res, 56), dir, prog);
-      const b = await recognize(makeOcrCanvas(res, 84), dir, prog);
-      text = (b.conf > a.conf ? b : a).text;
+      const r0 = await recognize(res, dir, (m) => setStatus(m));
+      text = r0.text;
     } catch (e) { console.error(e); }
     let ocrFailed = false;
     const tl = textLines(text).filter((s) => s.trim());
@@ -580,6 +617,7 @@ initFonts();
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js').then(() => navigator.serviceWorker.ready).then(() => {
     $('#swInfo').textContent = 'オフライン：準備済み';
+    warmUp().catch((e) => console.error(e));
   }).catch((e) => {
     $('#swInfo').textContent = 'オフライン：失敗（' + e.message + '）';
   });
