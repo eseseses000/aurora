@@ -19,8 +19,11 @@
   * { box-sizing: border-box; }
   html, body { margin: 0; background: var(--bg); color: var(--text);
     font-family: -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; font-size: 15px; }
-  body { padding: env(safe-area-inset-top) env(safe-area-inset-right) calc(env(safe-area-inset-bottom) + 24px) env(safe-area-inset-left); }
-  header { display: flex; align-items: center; gap: 8px; padding: 10px 12px; position: sticky; top: 0; z-index: 5; background: var(--bg); border-bottom: 1px solid var(--line); }
+  html, body { height: 100%; overflow: hidden; }
+  body { display: flex; flex-direction: column; height: 100dvh;
+    padding: env(safe-area-inset-top) calc(env(safe-area-inset-right) + 8px) env(safe-area-inset-bottom) calc(env(safe-area-inset-left) + 8px); }
+  #panel { flex: 0 0 auto; max-height: 44dvh; overflow-y: auto; -webkit-overflow-scrolling: touch; padding-bottom: 16px; border-top: 1px solid var(--line); margin-top: 8px; }
+  header { display: flex; align-items: center; gap: 8px; padding: 10px 12px; flex: none; }
   header h1 { font-size: 16px; white-space: nowrap; margin: 0 auto 0 0; font-weight: 600; }
   button, .btn { appearance: none; border: 1px solid var(--line); background: var(--panel); color: var(--text);
     border-radius: 10px; padding: 8px 12px; font-size: 14px; cursor: pointer; font-family: inherit; }
@@ -31,12 +34,13 @@
   .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
   .seg button { border: 0; border-radius: 0; background: transparent; }
   .seg button.on { background: var(--accent); color: #0b1a2b; font-weight: 600; }
-  #toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 12px; }
+  #toolbar { flex: none; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 12px; }
   #toolbar .zoom { margin-left: auto; display: flex; gap: 6px; align-items: center; }
-  #stage { position: relative; margin: 0 12px; height: 66vh; overflow: auto; background:
+  #stage { position: relative; margin: 0 12px; flex: 1 1 auto; min-height: 160px; overflow: auto; background:
     repeating-conic-gradient(#2a2e35 0% 25%, #23262c 0% 50%) 50% / 20px 20px; border-radius: 12px; border: 1px solid var(--line);
     -webkit-overflow-scrolling: touch; }
-  #wrap { min-width: 100%; min-height: 100%; display: flex; align-items: center; justify-content: center; width: max-content; height: max-content; }
+  #wrap { min-width: 100%; min-height: 100%; display: flex; align-items: center; justify-content: center; width: max-content; height: max-content; padding: 28px; box-sizing: border-box; }
+  #stage.capture #wrap { touch-action: none; }
   #view { display: block; touch-action: auto; flex: none; }
   label.btn[aria-disabled="true"] { opacity: .4; pointer-events: none; }
   #stage.capture #view { touch-action: none; }
@@ -98,6 +102,7 @@
   <div id="placeholder">画像を開く</div>
 </div>
 
+<div id="panel">
 <div id="selbar" hidden>
   <div class="seg" id="dirSel">
     <button data-dir="h" class="on">横書き</button>
@@ -171,6 +176,7 @@
     <p id="swInfo"></p>
   </div>
 </details>
+</div>
 
 <div id="saveDlg" hidden>
   <img id="saveImg" alt="">
@@ -178,7 +184,7 @@
   <button id="saveClose">閉じる</button>
 </div>
 
-<script src="vendor/tesseract/tesseract.min.js"></script>
+<script src="vendor/ort/ort.wasm.min.js"></script>
 <script type="module" src="js/app.js"></script>
 </body>
 </html>

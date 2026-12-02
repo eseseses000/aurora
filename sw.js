@@ -1,5 +1,5 @@
 // オフライン用：アプリ本体と文字認識データをすべて端末に保存する
-const VERSION = 'aurora-v2';
+const VERSION = 'aurora-v3';
 const FILES = [
   './',
   'index.html',
@@ -12,13 +12,11 @@ const FILES = [
   'js/fonts.js',
   'js/ocr.js',
   'js/render.js',
-  'vendor/tesseract/tesseract.min.js',
-  'vendor/tesseract/worker.min.js',
-  'vendor/core/tesseract-core-lstm.wasm.js',
-  'vendor/core/tesseract-core-simd-lstm.wasm.js',
-  'vendor/core/tesseract-core-relaxedsimd-lstm.wasm.js',
-  'lang/jpn.traineddata.gz',
-  'lang/jpn_vert.traineddata.gz',
+  'vendor/ort/ort.wasm.min.js',
+  'vendor/ort/ort-wasm-simd-threaded.mjs',
+  'vendor/ort/ort-wasm-simd-threaded.wasm',
+  'models/ppocrv5_rec.onnx',
+  'models/ppocrv5_dict.txt',
 ];
 
 self.addEventListener('install', (e) => {
