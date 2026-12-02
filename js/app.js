@@ -1,4 +1,4 @@
-import { analyzeRegion, inpaint, findLines, gradientEndpoints } from './analyze.js';
+import { analyzeRegion, inpaint, findLines, gradientEndpoints, localContrastMasks, refineWithMask } from './analyze.js';
 import { detectFonts, rankFonts, fitLayer } from './fonts.js';
 import { recognize, warmUp } from './ocr.js';
 import { drawLayer, hitLayer, layerCorners, textLines, layoutGlyphs } from './render.js';
@@ -363,8 +363,27 @@ async function analyze() {
     await frame();
     let text = '';
     try {
-      const r0 = await recognize(res, dir, (m) => setStatus(m));
-      text = r0.text;
+      // 色の解析で得た文字の形と、明暗から求めた2つの形で認識し、確信度の最も高いものを採用する
+      const cands = [res.G, ...localContrastMasks(crop, dir)];
+      let best = null, bi = 0;
+      for (let k = 0; k < cands.length; k++) {
+        const G = cands[k];
+        let any = false; for (let i = 0; i < G.length; i++) if (G[i]) { any = true; break; }
+        if (!any) continue;
+        const rc = k === 0 ? res : { ...res, G, lines: findLines(G, res.w, res.h, dir) };
+        const r0 = await recognize(rc, dir, (m) => setStatus(m));
+        // 確信度に、読めた文字数（記号のノイズを除く）を掛けて比べる
+        const n = [...r0.text].filter((ch) => !/[\s\-‐‑–—―:;・·…‥_~|｜'"`,.。、]/.test(ch)).length;
+        r0.n = n;
+        const score = r0.conf * n - (k === 0 ? 0 : 0.03);
+        if (globalThis.DEBUG) console.log('cand', k, r0.text, r0.conf);
+        if (r0.text && (!best || score > best.score)) { best = { ...r0, score }; bi = k; }
+      }
+      // 文字数の最大値で割って、確信度の尺度にそろえる
+      if (best) {
+        text = best.text;
+        if (bi > 0) res = refineWithMask(res, cands[bi]);
+      }
     } catch (e) { console.error(e); }
     let ocrFailed = false;
     const tl = textLines(text).filter((s) => s.trim());
@@ -382,7 +401,7 @@ async function analyze() {
       fontId: def.id,
       fill: res.fill,
       strokes: res.strokes,
-      shadow: res.shadow || { enabled: false, color: '#000000', dx: 3, dy: 3, blur: 0 },
+      shadow: { strength: 1, ...(res.shadow || { enabled: false, color: '#000000', dx: 3, dy: 3, blur: 0 }) },
       erase: $('#optErase').checked,
       rect: r,
       res,
@@ -390,7 +409,7 @@ async function analyze() {
     };
     adjustGradient(layer);
     const grow = 2 + Math.ceil(layer.shadow.enabled ? layer.shadow.blur : 0);
-    layer.patch = { x: r.x, y: r.y, data: inpaint(crop, res.erase, grow) };
+    layer.patch = erasePatch(r, res.erase, grow);
     state.layers.push(layer);
     state.sel = null;
     $('#selbar').hidden = true;
@@ -412,6 +431,23 @@ async function analyze() {
     $('#btnAnalyze').disabled = false;
   }
 }
+// 元の文字を消した画像片を作る。範囲の外側も少し含めて、周りの色から埋める
+function erasePatch(r, mask, grow) {
+  const m = 24;
+  const ex = Math.max(0, r.x - m), ey = Math.max(0, r.y - m);
+  const ew = Math.min(state.w, r.x + r.w + m) - ex, eh = Math.min(state.h, r.y + r.h + m) - ey;
+  const big = state.orig.getContext('2d').getImageData(ex, ey, ew, eh);
+  const M = new Uint8Array(ew * eh);
+  for (let y = 0; y < r.h; y++) for (let x = 0; x < r.w; x++) {
+    if (mask[y * r.w + x]) M[(y + r.y - ey) * ew + x + r.x - ex] = 1;
+  }
+  // 外周2画素は必ず元の色を使う
+  for (let y = 0; y < eh; y++) for (let x = 0; x < ew; x++) {
+    if (x < 2 || y < 2 || x >= ew - 2 || y >= eh - 2) M[y * ew + x] = 0;
+  }
+  return { x: ex, y: ey, data: inpaint(big, M, grow) };
+}
+
 // グラデーションの端の色を、実際の描画範囲に合わせて計算し直す
 function adjustGradient(layer) {
   const f = layer.fill;

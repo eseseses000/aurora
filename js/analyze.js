@@ -885,6 +885,55 @@ export function analyzeRegion(img, opts = {}) {
     }
   }
 
+  // 光彩の救済：輪郭がくっきりした色の塊が別にあり、帯の解析で選んだ塗りの輪郭がぼやけている場合は、
+  // くっきりした塊を文字、その周りのぼやけた色を光彩（ずれ0の影）とみなす
+  let glowK = -1;
+  {
+    const grad = new Float32Array(N);
+    for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+      const i = y * w + x;
+      const gx = (lab[(i - w + 1) * 3] + 2 * lab[(i + 1) * 3] + lab[(i + w + 1) * 3]) - (lab[(i - w - 1) * 3] + 2 * lab[(i - 1) * 3] + lab[(i + w - 1) * 3]);
+      const gy = (lab[(i + w - 1) * 3] + 2 * lab[(i + w) * 3] + lab[(i + w + 1) * 3]) - (lab[(i - w - 1) * 3] + 2 * lab[(i - w) * 3] + lab[(i - w + 1) * 3]);
+      grad[i] = Math.hypot(gx, gy) / 8;
+    }
+    // 背景側の色に分類された文字（光彩に囲まれた部分）も候補に含める
+    const inside = new Uint8Array(N);
+    let fgN = 0; for (let i = 0; i < N; i++) { inside[i] = fg[i] || Emask[i] ? 1 : 0; fgN += inside[i]; }
+    const cnt = new Float64Array(K);
+    for (let i = 0; i < N; i++) if (inside[i]) cnt[labels[i]]++;
+    const sharp = [];
+    for (let k = 0; k < K; k++) {
+      const c = { k, count: cnt[k], lab: centers[k] };
+      if (c.count < fgN * 0.02) continue;
+      let sg = 0, n = 0;
+      for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+        const i = y * w + x;
+        if (labels[i] !== c.k || !inside[i]) continue;
+        if (labels[i - 1] !== c.k || labels[i + 1] !== c.k || labels[i - w] !== c.k || labels[i + w] !== c.k) {
+          // 境界の外側1画素の勾配も見る（アンチエイリアスの画素が別の塊になるため）
+          sg += Math.max(grad[i], grad[i - 1], grad[i + 1], grad[i - w], grad[i + w]); n++;
+        }
+      }
+      if (n) sharp.push({ k: c.k, s: sg / n, lab: c.lab, n: c.count });
+    }
+    // 外側からの深さ（光彩の内側にある文字は深い）
+    const dIn = edt(inside, w, h);
+    for (const c of sharp) {
+      let sd = 0, n = 0;
+      for (let i = 0; i < N; i++) if (inside[i] && labels[i] === c.k) { sd += Math.sqrt(dIn[i]); n++; }
+      c.depth = n ? sd / n : 0;
+    }
+    sharp.sort((a, b) => b.s - a.s);
+    const near = (col) => sharp.reduce((b, c) => (!b || dE(c.lab, col) < dE(b.lab, col) ? c : b), null);
+    const fb = near(fillBand.col);
+    if (globalThis.DEBUG) console.log('sharp', JSON.stringify(sharp.map((x) => [labHex(x.lab), x.s.toFixed(1), x.n, x.depth.toFixed(1)])), fb && labHex(fb.lab));
+    if ((!shadow || softHalo) && sharp.length >= 2 && fb && sharp[0].k !== fb.k && sharp[0].s > fb.s * 1.25
+      && (strokeBands.length === 0 || sharp[0].depth > fb.depth * 1.2)) {
+      glowK = sharp[0].k;
+      var glowCols = sharp.filter((c) => c.k !== sharp[0].k && !isBg[c.k] && dE(c.lab, sharp[0].lab) > 20).map((c) => c.lab);
+    }
+  }
+
   // 文字の形（縁取りの内側）
   const G = new Uint8Array(N);
   const thr2 = (strokeTotal + (strokeTotal > 0 ? 0.5 : 0)) ** 2;
@@ -892,10 +941,43 @@ export function analyzeRegion(img, opts = {}) {
   // 縁取りや背景の色に近い画素（字画の穴など）は文字の形から除く
   const excl = [...strokeBands.map((b) => b.col), bgLab].filter((c) => dE(c, fillBand.col) > 25);
   for (let i = 0; i < N; i++) {
-    if (core[i] && dist[i] > thr2) {
+    if (glowK >= 0 ? labels[i] === glowK && fg[i] : core[i] && dist[i] > thr2) {
       const p = [lab[i * 3], lab[i * 3 + 1], lab[i * 3 + 2]];
-      if (excl.some((c) => dE(p, c) < 18)) continue;
+      if (glowK < 0 && excl.some((c) => dE(p, c) < 18)) continue;
       G[i] = 1;
+      const x = i % w, y = (i / w) | 0;
+      if (x < gx0) gx0 = x; if (x > gx1) gx1 = x; if (y < gy0) gy0 = y; if (y > gy1) gy1 = y;
+    }
+  }
+  if (glowK >= 0) {
+    // 光彩の内側にある、光彩の色から離れた色の画素を文字とする（背景と同じ系統の色の文字も含める）
+    G.fill(0);
+    const cand = new Uint8Array(N);
+    for (let i = 0; i < N; i++) {
+      if (conn[i] && !fg[i]) continue;
+      const p = [lab[i * 3], lab[i * 3 + 1], lab[i * 3 + 2]];
+      if (glowCols.every((c) => dE(p, c) > 24)) cand[i] = 1;
+    }
+    // 外側の背景に接している塊は背景の一部なので除く
+    const seen = new Uint8Array(N), q = new Int32Array(N);
+    for (let st = 0; st < N; st++) {
+      if (!cand[st] || seen[st]) continue;
+      let qt = 0, qh = 0, touch = 0;
+      seen[st] = 1; q[qt++] = st;
+      while (qh < qt) {
+        const i = q[qh++], x = i % w, y = (i / w) | 0;
+        const nb = [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, y > 0 ? i - w : -1, y < h - 1 ? i + w : -1];
+        if (x === 0 || y === 0 || x === w - 1 || y === h - 1) touch++;
+        for (const j of nb) {
+          if (j < 0) continue;
+          if (conn[j] && !fg[j] && !cand[j]) touch++;
+          if (cand[j] && !seen[j]) { seen[j] = 1; q[qt++] = j; }
+        }
+      }
+      if (touch <= Math.max(2, qt * 0.02)) for (let k = 0; k < qt; k++) G[q[k]] = 1;
+    }
+    gx0 = w; gy0 = h; gx1 = -1; gy1 = -1;
+    for (let i = 0; i < N; i++) if (G[i]) {
       const x = i % w, y = (i / w) | 0;
       if (x < gx0) gx0 = x; if (x > gx1) gx1 = x; if (y < gy0) gy0 = y; if (y > gy1) gy1 = y;
     }
@@ -910,7 +992,26 @@ export function analyzeRegion(img, opts = {}) {
   const f2 = fillFrom * fillFrom;
   const fillIdx = [];
   const fTo2 = (fillBand.to + 0.5) ** 2;
-  for (let i = 0; i < N; i++) if (core[i] && dist[i] >= f2 - 0.01 && dist[i] <= fTo2 && G[i]) fillIdx.push(i);
+  if (glowK >= 0) for (let i = 0; i < N; i++) { if (G[i]) fillIdx.push(i); }
+  else for (let i = 0; i < N; i++) if (core[i] && dist[i] >= f2 - 0.01 && dist[i] <= fTo2 && G[i]) fillIdx.push(i);
+  if (glowK >= 0) {
+    // 光彩の色と広がり：文字のすぐ外側の色と、外側の輪郭までの距離
+    const invG = G.map((v) => (v ? 0 : 1));
+    const dG = edt(invG, w, h);
+    const Ls = [], As = [], Bs = [], ext = [];
+    for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+      const i = y * w + x;
+      if (!fg[i] || G[i]) continue;
+      const d = Math.sqrt(dG[i]);
+      if (d >= 2 && d <= 4) { Ls.push(lab[i * 3]); As.push(lab[i * 3 + 1]); Bs.push(lab[i * 3 + 2]); }
+      if (conn[i - 1] || conn[i + 1] || conn[i - w] || conn[i + w]) ext.push(d);
+    }
+    if (Ls.length) {
+      const e = Math.max(2, median(ext));
+      shadow = { enabled: true, color: labHex([median(Ls), median(As), median(Bs)]), dx: 0, dy: 0, blur: Math.round(e * 3) / 2, strength: 5 };
+      strokes[0].enabled = false; strokes[1].enabled = false;
+    }
+  }
   const stp = Math.max(1, Math.floor(fillIdx.length / 20000));
   for (let j = 0; j < fillIdx.length; j += stp) {
     const i = fillIdx[j];
@@ -921,6 +1022,11 @@ export function analyzeRegion(img, opts = {}) {
   // 消去用マスク：外周につながる背景以外すべて
   const erase = new Uint8Array(N);
   for (let i = 0; i < N; i++) erase[i] = conn[i] && !(softHalo && softHalo[i]) ? 0 : 1;
+  if (glowK >= 0 && shadow) {
+    // 光彩のときは、文字の形を光彩の広がりだけ広げた範囲を消す
+    const e2 = dilate(G, w, h, shadow.blur + 4);
+    for (let i = 0; i < N; i++) erase[i] = e2[i];
+  }
 
   return {
     img, w, h, dir, G, gbox, lines, fill, strokes, shadow, fillIsBg,
@@ -1020,4 +1126,127 @@ export function gradientEndpoints(model, box) {
   const pc = cx * ux + cy * uy;
   const at = (p) => '#' + [0, 1, 2].map((c) => Math.max(0, Math.min(255, Math.round(model.m[c] + model.k[c] * p))).toString(16).padStart(2, '0')).join('');
   return [at(pc - L), at(pc + L)];
+}
+
+// ---------- 局所的な明暗による文字の形（色の解析が崩れた場合の候補） ----------
+// 周囲より明るい画素（明るい文字）と、周囲より暗い画素（暗い文字）の2つのマスクを返す
+export function localContrastMasks(img, dir = 'h') {
+  const { width: w, height: h, data } = img;
+  const N = w * h;
+  const L = new Float64Array(N);
+  for (let i = 0; i < N; i++) L[i] = rgb2lab(data[i * 4], data[i * 4 + 1], data[i * 4 + 2])[0];
+  // 積分画像で局所平均と標準偏差を求める
+  const S = new Float64Array((w + 1) * (h + 1)), S2 = new Float64Array((w + 1) * (h + 1));
+  for (let y = 0; y < h; y++) {
+    let rs = 0, rs2 = 0;
+    for (let x = 0; x < w; x++) {
+      const v = L[y * w + x];
+      rs += v; rs2 += v * v;
+      S[(y + 1) * (w + 1) + x + 1] = S[y * (w + 1) + x + 1] + rs;
+      S2[(y + 1) * (w + 1) + x + 1] = S2[y * (w + 1) + x + 1] + rs2;
+    }
+  }
+  const r = Math.max(7, Math.min(40, Math.round(Math.min(w, h) * 0.18)));
+  const bright = new Uint8Array(N), dark = new Uint8Array(N);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const x0 = Math.max(0, x - r), x1 = Math.min(w, x + r + 1), y0 = Math.max(0, y - r), y1 = Math.min(h, y + r + 1);
+    const n = (x1 - x0) * (y1 - y0);
+    const s = S[y1 * (w + 1) + x1] - S[y0 * (w + 1) + x1] - S[y1 * (w + 1) + x0] + S[y0 * (w + 1) + x0];
+    const s2 = S2[y1 * (w + 1) + x1] - S2[y0 * (w + 1) + x1] - S2[y1 * (w + 1) + x0] + S2[y0 * (w + 1) + x0];
+    const m = s / n, sd = Math.sqrt(Math.max(0, s2 / n - m * m));
+    const t = Math.max(6, sd * 0.5);
+    const v = L[y * w + x];
+    if (v > m + t) bright[y * w + x] = 1;
+    else if (v < m - t) dark[y * w + x] = 1;
+  }
+  return [cleanMask(bright, w, h, dir), cleanMask(dark, w, h, dir)];
+}
+
+// 小さな点と、範囲の端に接する塊を除く
+function cleanMask(M, w, h, dir) {
+  const N = w * h;
+  const seen = new Uint8Array(N), q = new Int32Array(N);
+  let total = 0; for (let i = 0; i < N; i++) total += M[i];
+  const minA = Math.max(6, total * 0.002);
+  const comps = [];
+  for (let st = 0; st < N; st++) {
+    if (!M[st] || seen[st]) continue;
+    let qh = 0, qt = 0, edge = false, x0 = w, x1 = 0, y0 = h, y1 = 0;
+    seen[st] = 1; q[qt++] = st;
+    while (qh < qt) {
+      const i = q[qh++], x = i % w, y = (i / w) | 0;
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      if (x === 0 || y === 0 || x === w - 1 || y === h - 1) edge = true;
+      const nb = [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, y > 0 ? i - w : -1, y < h - 1 ? i + w : -1];
+      for (const j of nb) if (j >= 0 && M[j] && !seen[j]) { seen[j] = 1; q[qt++] = j; }
+    }
+    if (!edge && qt >= minA) comps.push({ px: q.slice(0, qt), n: qt, x0, x1, y0, y1 });
+  }
+  // 大きな塊が並ぶ帯（縦書きなら列の左右、横書きなら行の上下）から外れた小さな塊は、背景の点とみなして除く
+  const out = new Uint8Array(N);
+  if (!comps.length) return out;
+  const big = Math.max(...comps.map((c) => c.n));
+  const main = comps.filter((c) => c.n >= big * 0.12);
+  const v = dir === 'v';
+  const b0 = Math.min(...main.map((c) => (v ? c.x0 : c.y0))), b1 = Math.max(...main.map((c) => (v ? c.x1 : c.y1)));
+  const m = (b1 - b0) * 0.08;
+  for (const c of comps) {
+    const c0 = v ? c.x0 : c.y0, c1 = v ? c.x1 : c.y1;
+    const inside = c0 >= b0 - m && c1 <= b1 + m;
+    if (c.n >= big * 0.12 || (inside && c.n >= big * 0.01)) for (const i of c.px) out[i] = 1;
+  }
+  return out;
+}
+
+// 別の文字の形 G で、行・外接矩形・塗り・光彩を計算し直す
+export function refineWithMask(res, G) {
+  const { w, h, img, dir } = res;
+  const N = w * h, data = img.data;
+  let x0 = w, y0 = h, x1 = -1, y1 = -1;
+  const samples = [];
+  const idx = [];
+  for (let i = 0; i < N; i++) if (G[i]) idx.push(i);
+  const stp = Math.max(1, Math.floor(idx.length / 20000));
+  for (const i of idx) { const x = i % w, y = (i / w) | 0; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  // 塗り：文字の内側（輪郭から1画素以上内側）の画素
+  const dIn = edt(G, w, h);
+  for (let j = 0; j < idx.length; j += stp) {
+    const i = idx[j];
+    if (dIn[i] < 2 && idx.length > 400) continue;
+    samples.push({ x: i % w, y: (i / w) | 0, lab: rgb2lab(data[i * 4], data[i * 4 + 1], data[i * 4 + 2]), rgb: [data[i * 4], data[i * 4 + 1], data[i * 4 + 2]] });
+  }
+  const gbox = { x0, y0, x1: x1 + 1, y1: y1 + 1 };
+  const lines = findLines(G, w, h, dir);
+  const fill = samples.length ? analyzeFill(samples, lines, dir, gbox) : res.fill;
+  // 光彩：文字のすぐ外側と、離れた位置の色の差
+  const inv = G.map((v) => (v ? 0 : 1));
+  const dOut = edt(inv, w, h);
+  const thick = Math.max(2, median(Array.from(idx.filter((_, k) => k % 3 === 0), (i) => Math.sqrt(dIn[i]))) * 2);
+  const R = Math.max(8, Math.min(30, Math.round(thick * 2)));
+  const nearC = [[], [], []], farC = [[], [], []];
+  const ext = [];
+  for (let i = 0; i < N; i++) {
+    if (G[i]) continue;
+    const d = Math.sqrt(dOut[i]);
+    const l = rgb2lab(data[i * 4], data[i * 4 + 1], data[i * 4 + 2]);
+    if (d >= 2 && d <= 4) for (let c = 0; c < 3; c++) nearC[c].push(l[c]);
+    else if (d >= R && d <= R + 4) for (let c = 0; c < 3; c++) farC[c].push(l[c]);
+  }
+  let shadow = res.shadow;
+  if (nearC[0].length && farC[0].length) {
+    const nc = nearC.map(median), fc = farC.map(median);
+    if (dE(nc, fc) > 15) {
+      // 光彩の広がり：近い色が続く距離
+      let reach = R;
+      for (let d = 2; d <= R; d++) {
+        const ring = [[], [], []];
+        for (let i = 0; i < N; i += 2) if (!G[i] && Math.round(Math.sqrt(dOut[i])) === d) { const l = rgb2lab(data[i * 4], data[i * 4 + 1], data[i * 4 + 2]); for (let c = 0; c < 3; c++) ring[c].push(l[c]); }
+        if (ring[0].length && dE(ring.map(median), fc) < dE(nc, fc) * 0.5) { reach = d; break; }
+      }
+      shadow = { enabled: true, color: labHex(nc), dx: 0, dy: 0, blur: Math.max(2, reach * 3), strength: 5 };
+    }
+  }
+  const strokes = res.strokes.map((s) => ({ ...s, enabled: false }));
+  const erase = dilate(G, w, h, (shadow && shadow.enabled ? shadow.blur : 0) + 4);
+  return { ...res, G, gbox, lines, fill, shadow, strokes, strokeTotal: 0, erase };
 }

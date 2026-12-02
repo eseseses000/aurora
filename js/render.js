@@ -176,7 +176,9 @@ export function renderLayer(layer, opts = {}) {
   c.shadowBlur = Math.max(0, sh.blur);
   c.shadowOffsetX = sh.dx + BIG;
   c.shadowOffsetY = sh.dy;
-  c.drawImage(T, -BIG, 0);
+  // 強さ：影を重ねて描く回数（光彩を濃くするため）
+  const times = Math.max(1, Math.min(8, Math.round(sh.strength || 1)));
+  for (let k = 0; k < times; k++) c.drawImage(T, -BIG, 0);
   c.restore();
   c.drawImage(T, 0, 0);
   return { canvas: C, ox, oy, layout: lay };
