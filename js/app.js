@@ -1,7 +1,7 @@
 import { analyzeRegion, inpaint, findLines, gradientEndpoints, localContrastMasks, refineWithMask, maskFill, edgeSharpness } from './analyze.js';
 import { detectFonts, rankFonts, fitLayer, measureInk, BUNDLED, registerBundled, loadBundled, bundledLoaded } from './fonts.js';
 
-const APP_VERSION = 'v8'; // sw.js の VERSION と合わせる
+const APP_VERSION = 'v9'; // sw.js の VERSION と合わせる
 import { recognize, warmUp, detect } from './ocr.js';
 import { drawLayer, hitLayer, layerCorners, textLines, layoutGlyphs } from './render.js';
 
@@ -11,7 +11,7 @@ const $$ = (s) => [...document.querySelectorAll(s)];
 const MAX_SIDE = 2560;
 const state = {
   orig: null, base: null, comp: null, w: 0, h: 0,
-  layers: [], cur: null, mode: 'pan', zoom: 1, sel: null, dir: 'h', dirty: true,
+  layers: [], cur: null, mode: 'pan', zoom: 1, sel: null, dir: 'v', dirty: true,
 };
 let fonts = [];
 let nextId = 1;
@@ -67,6 +67,7 @@ $('#file').addEventListener('change', async (e) => {
   if (!f) return;
   try {
     const c = await loadImageFile(f);
+    if (state.orig) pushHistory();
     state.layers = []; state.cur = null;
     setImage(c);
     rebuildBase();
@@ -88,6 +89,7 @@ $('#fileB').addEventListener('change', async (e) => {
   if (!f || !state.layers.length) return;
   try {
     const c = await loadImageFile(f);
+    pushHistory();
     const aw = state.w, ah = state.h;
     const k = Math.min(c.width / aw, c.height / ah);
     const moved = state.layers.map((l) => {
@@ -140,6 +142,57 @@ function rebuildBase() {
   requestRender();
 }
 
+
+// ---------- 元に戻す・やり直す ----------
+// 変更の直前に状態を保存する。重い解析結果や消去の画像片は参照のまま共有する
+const history = { undo: [], redo: [] };
+function cloneLayer(l) {
+  const { res, patch, ...rest } = l;
+  return { ...JSON.parse(JSON.stringify(rest)), res, patch, fill: { ...JSON.parse(JSON.stringify(l.fill)), model: l.fill && l.fill.model } };
+}
+function snapshot() {
+  return { layers: state.layers.map(cloneLayer), curId: state.cur ? state.cur.id : null, orig: state.orig };
+}
+function pushHistory() {
+  if (!state.orig) return;
+  history.undo.push(snapshot());
+  if (history.undo.length > 40) history.undo.shift();
+  history.redo = [];
+  updateUndoButtons();
+}
+function restore(snap) {
+  if (snap.orig !== state.orig) { setImage(snap.orig); applyZoom(); }
+  state.layers = snap.layers.map(cloneLayer);
+  state.cur = state.layers.find((l) => l.id === snap.curId) || null;
+  rebuildBase();
+  renderLayerList();
+  showEditor();
+  markDirty();
+}
+function updateUndoButtons() {
+  $('#btnUndo').disabled = !history.undo.length;
+  $('#btnRedo').disabled = !history.redo.length;
+}
+$('#btnUndo').onclick = () => {
+  if (!history.undo.length) return;
+  history.redo.push(snapshot());
+  restore(history.undo.pop());
+  updateUndoButtons();
+};
+$('#btnRedo').onclick = () => {
+  if (!history.redo.length) return;
+  history.undo.push(snapshot());
+  restore(history.redo.pop());
+  updateUndoButtons();
+};
+// 入力欄の連続した変更は、入力を始めた時点で1回だけ保存する
+let editBurst = null;
+function pushHistoryForEdit() {
+  if (!editBurst) pushHistory();
+  clearTimeout(editBurst);
+  editBurst = setTimeout(() => { editBurst = null; }, 800);
+}
+
 // ---------- 表示 ----------
 function fitScale() {
   const sw = stage.clientWidth - 2 - PAD * 2, sh = stage.clientHeight - 2 - PAD * 2;
@@ -165,6 +218,29 @@ function zoomBy(f) {
   stage.scrollLeft = cx * scale() - stage.clientWidth / 2;
   stage.scrollTop = cy * scale() - stage.clientHeight / 2;
 }
+// 画像上の点 anchor が、画面上の点 screen（clientX/Y）に来るように拡大率を変える
+function zoomAt(z, anchor, screen) {
+  if (!state.orig) return;
+  state.zoom = Math.max(1, Math.min(12, z));
+  applyZoom();
+  const r = view.getBoundingClientRect();
+  const s = r.width / state.w;
+  stage.scrollLeft += r.left + anchor.x * s - screen.x;
+  stage.scrollTop += r.top + anchor.y * s - screen.y;
+}
+// 「表示」モードでは、iPhone の2本指ジェスチャーで拡大縮小する（ページ全体の拡大は止める）
+let gest = null;
+stage.addEventListener('gesturestart', (e) => {
+  e.preventDefault();
+  if (state.mode !== 'pan' || !state.orig) return;
+  gest = { z0: state.zoom, anchor: toImage(e) };
+});
+stage.addEventListener('gesturechange', (e) => {
+  e.preventDefault();
+  if (!gest) return;
+  zoomAt(gest.z0 * e.scale, gest.anchor, { x: e.clientX, y: e.clientY });
+});
+stage.addEventListener('gestureend', (e) => { e.preventDefault(); gest = null; });
 window.addEventListener('resize', applyZoom);
 if (window.ResizeObserver) new ResizeObserver(() => applyZoom()).observe(stage);
 
@@ -260,15 +336,25 @@ wrapEl.addEventListener('pointerdown', (e) => {
   try { wrapEl.setPointerCapture(e.pointerId); } catch (_) { /* 無視 */ }
   pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
   const p = toImage(e);
-  if (state.mode === 'move' && pts.size === 2 && state.cur) {
-    // 2本指：拡大縮小
-    const l = state.cur;
-    const b = layoutGlyphs(l).bounds;
-    drag = { type: 'pinch', d0: pinchInfo().d, src: JSON.parse(JSON.stringify({ ...l, res: null, patch: null })),
-      cx: l.x + (b.x0 + b.x1) / 2, cy: l.y + (b.y0 + b.y1) / 2 };
+  if (pts.size === 2) {
+    if (state.mode === 'move' && state.cur && drag && drag.type === 'move') {
+      // 移動モードで、選択中の文字の上から2本指にしたとき：文字の拡大縮小
+      const l = state.cur;
+      if (drag.saved) { l.x = drag.lx; l.y = drag.ly; } else pushHistory();
+      const b = layoutGlyphs(l).bounds;
+      drag = { type: 'pinch', d0: pinchInfo().d, src: JSON.parse(JSON.stringify({ ...l, res: null, patch: null })),
+        cx: l.x + (b.x0 + b.x1) / 2, cy: l.y + (b.y0 + b.y1) / 2 };
+      return;
+    }
+    // それ以外：画面の拡大縮小（範囲選択の途中なら、選択を元に戻す）
+    if (drag && drag.type === 'select') state.sel = drag.prevSel || null;
+    const [a, b] = [...pts.values()];
+    const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    drag = { type: 'zoom', d0: pinchInfo().d, z0: state.zoom, anchor: toImage({ clientX: mid.x, clientY: mid.y }) };
+    requestRender();
     return;
   }
-  if (pts.size > 1) return;
+  if (pts.size > 2) return;
   if (state.mode === 'select') {
     const q = toImage(e, true);
     const tol = 26 / scale();
@@ -290,14 +376,15 @@ wrapEl.addEventListener('pointerdown', (e) => {
         return;
       }
     }
+    const prevSel = state.sel;
     state.sel = { x0: q.x, y0: q.y, x1: q.x, y1: q.y };
     $('#selbar').hidden = true;
-    drag = { type: 'select' };
+    drag = { type: 'select', prevSel };
   } else if (state.mode === 'move') {
     const hit = [...state.layers].reverse().find((l) => hitLayer(l, p.x, p.y));
     if (hit) {
       selectLayer(hit);
-      drag = { type: 'move', sx: p.x, sy: p.y, lx: hit.x, ly: hit.y };
+      drag = { type: 'move', sx: p.x, sy: p.y, lx: hit.x, ly: hit.y, saved: false };
     }
   }
   requestRender();
@@ -305,6 +392,12 @@ wrapEl.addEventListener('pointerdown', (e) => {
 wrapEl.addEventListener('pointermove', (e) => {
   if (pts.has(e.pointerId)) pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
   if (!drag) return;
+  if (drag.type === 'zoom') {
+    if (pts.size < 2) return;
+    const [a, b] = [...pts.values()];
+    zoomAt(drag.z0 * pinchInfo().d / drag.d0, drag.anchor, { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+    return;
+  }
   if (drag.type === 'pinch') {
     if (pts.size < 2 || !state.cur) return;
     const k = Math.max(0.05, pinchInfo().d / drag.d0);
@@ -328,6 +421,7 @@ wrapEl.addEventListener('pointermove', (e) => {
     requestRender();
   }
   else if (drag.type === 'move' && state.cur) {
+    if (!drag.saved) { pushHistory(); drag.saved = true; }
     state.cur.x = r2(drag.lx + p.x - drag.sx);
     state.cur.y = r2(drag.ly + p.y - drag.sy);
     syncEditor(['x', 'y']);
@@ -336,14 +430,15 @@ wrapEl.addEventListener('pointermove', (e) => {
 });
 const endDrag = (e) => {
   pts.delete(e.pointerId);
-  if (drag && (drag.type === 'select' || drag.type === 'moveSel')) {
+  if (drag && (drag.type === 'select' || drag.type === 'moveSel') && state.sel) {
     const r = normRect(state.sel);
     if (r.w >= 8 && r.h >= 8) $('#selbar').hidden = false;
     else state.sel = null;
     drag = null;
     requestRender();
   }
-  if (drag && drag.type === 'pinch' && pts.size > 0) { drag = null; return; }
+  if (drag && (drag.type === 'pinch' || drag.type === 'zoom') && pts.size > 0) { drag = { type: 'idle' }; return; }
+  if (drag && drag.type === 'idle' && pts.size > 0) return;
   drag = null;
 };
 wrapEl.addEventListener('pointerup', endDrag);
@@ -557,6 +652,7 @@ async function analyze() {
     };
     if (main.fill.model) layer.fill.model = main.fill.model;
     adjustGradient(layer);
+    pushHistory();
     state.layers.push(layer);
     const made = [{ layer, def }];
     state.sel = null;
@@ -744,6 +840,7 @@ $$('#editor [data-k]').forEach((el) => {
     const l = state.cur;
     if (!l) return;
     const k = el.dataset.k;
+    pushHistoryForEdit();
     let v;
     if (el.type === 'checkbox') v = el.checked;
     else if (el.type === 'number' || el.type === 'range') { v = parseFloat(el.value); if (!isFinite(v)) return; }
@@ -757,6 +854,7 @@ $$('#editor [data-k]').forEach((el) => {
 });
 $('#f-text').addEventListener('input', (e) => {
   if (!state.cur) return;
+  pushHistoryForEdit();
   state.cur.text = e.target.value;
   renderLayerList();
   markDirty();
@@ -765,6 +863,7 @@ $('#f-font').addEventListener('change', (e) => {
   const l = state.cur;
   const f = fonts.find((x) => x.id === e.target.value);
   if (!l || !f) return;
+  pushHistory();
   l.fontId = f.id; l.family = f.family; l.weight = f.weight;
   markDirty();
   if (f.bundled) loadBundled(f.id).then(markDirtyAll);
@@ -785,6 +884,7 @@ function resFor(l) {
 $('#btnRejudge').onclick = () => {
   const l = state.cur;
   if (!l || !l.res || !fonts.length) return;
+  pushHistory();
   const res = resFor(l);
   const rank = rankFonts(res, l.text, fonts);
   l.rank = rank.slice(0, 6).map((x) => ({ id: x.def.id, label: x.def.label, cat: x.def.cat, score: x.score }));
@@ -798,6 +898,7 @@ $('#btnRejudge').onclick = () => {
 $('#btnRefit').onclick = () => {
   const l = state.cur;
   if (!l || !l.res) return;
+  pushHistory();
   const def = fonts.find((f) => f.id === l.fontId) || { family: l.family, weight: l.weight };
   Object.assign(l, pickFit(fitLayer(resFor(l), l.text, def, { x: l.rect.x, y: l.rect.y })));
   syncEditor();
@@ -810,6 +911,7 @@ function pickFit(f) {
 $('#btnDelete').onclick = () => {
   const l = state.cur;
   if (!l) return;
+  pushHistory();
   state.layers = state.layers.filter((x) => x !== l);
   state.cur = null;
   rebuildBase();
