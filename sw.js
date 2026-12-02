@@ -1,5 +1,5 @@
 // オフライン用：アプリ本体と文字認識データをすべて端末に保存する
-const VERSION = 'aurora-v6';
+const VERSION = 'aurora-v8';
 const FILES = [
   './',
   'index.html',
@@ -17,6 +17,7 @@ const FILES = [
   'vendor/ort/ort-wasm-simd-threaded.wasm',
   'models/ppocrv5_rec.onnx',
   'models/ppocrv5_dict.txt',
+  'models/ppocrv5_det.ort',
   'fonts/DelaGothicOne-Regular.woff2',
   'fonts/HachiMaruPop-Regular.woff2',
   'fonts/KaiseiDecol-Bold.woff2',
