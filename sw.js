@@ -1,5 +1,5 @@
 // オフライン用：アプリ本体と文字認識データをすべて端末に保存する
-const VERSION = 'aurora-v4';
+const VERSION = 'aurora-v6';
 const FILES = [
   './',
   'index.html',
@@ -17,6 +17,23 @@ const FILES = [
   'vendor/ort/ort-wasm-simd-threaded.wasm',
   'models/ppocrv5_rec.onnx',
   'models/ppocrv5_dict.txt',
+  'fonts/DelaGothicOne-Regular.woff2',
+  'fonts/HachiMaruPop-Regular.woff2',
+  'fonts/KaiseiDecol-Bold.woff2',
+  'fonts/KiwiMaru-Medium.woff2',
+  'fonts/KleeOne-SemiBold.woff2',
+  'fonts/MPLUS1p-Black.woff2',
+  'fonts/MPLUSRounded1c-ExtraBold.woff2',
+  'fonts/MochiyPopOne-Regular.woff2',
+  'fonts/PottaOne-Regular.woff2',
+  'fonts/RampartOne-Regular.woff2',
+  'fonts/ReggaeOne-Regular.woff2',
+  'fonts/RocknRollOne-Regular.woff2',
+  'fonts/ShipporiMinchoB1-ExtraBold.woff2',
+  'fonts/YuseiMagic-Regular.woff2',
+  'fonts/ZenKakuGothicNew-Black.woff2',
+  'fonts/ZenMaruGothic-Black.woff2',
+  'fonts/ZenOldMincho-Black.woff2',
 ];
 
 self.addEventListener('install', (e) => {

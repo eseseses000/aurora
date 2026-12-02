@@ -22,9 +22,11 @@
 
 ## 更新するとき
 
-`sw.js` の `VERSION`（例：`aurora-v3` → `aurora-v3`）を書き換えてからプッシュする。書き換えないと、端末に保存された古いファイルが使われ続ける。
+`sw.js` の `VERSION`（例：`aurora-v6` → `aurora-v7`）と、`js/app.js` の `APP_VERSION`（画面のタイトル横に表示される）を一緒に書き換えてからプッシュする。書き換えないと、端末に保存された古いファイルが使われ続ける。
 
 ## フォント候補
+
+`fonts/` にフリーフォント17書体（SIL Open Font License）を同梱している。ライセンスは `fonts/LICENSES.txt`。
 
 `js/fonts.js` の `FONT_DEFS` に定義している。端末で使えないフォントは起動時に自動で除外する。
 iPhoneに後から追加したフォント（筑紫A丸ゴシック、凸版文久明朝、游ゴシック体など）は、Safariのページからは使えない場合がある。使えるフォントの一覧は、画面下の「使い方とオフライン」に表示される。
@@ -42,3 +44,4 @@ iPhoneに後から追加したフォント（筑紫A丸ゴシック、凸版文�
 | `sw.js` | オフライン対応 |
 | `vendor/ort/` | ONNX Runtime Web（MIT License） |
 | `models/` | PP-OCRv5 認識モデルと文字辞書（Apache License 2.0） |
+| `fonts/` | 同梱フリーフォント（SIL Open Font License 1.1） |
