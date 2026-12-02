@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Aurora">
+<meta name="theme-color" content="#1c1f24">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="icon" href="icons/icon-192.png">
+<title>Aurora｜画像の文字を解析して編集</title>
+<style>
+  :root {
+    --bg: #1c1f24; --panel: #262a31; --line: #3a3f48; --text: #e8eaed; --sub: #9aa0a6;
+    --accent: #6fb3ff; --danger: #ff7a7a;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font-family: -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; font-size: 15px; }
+  body { padding: env(safe-area-inset-top) env(safe-area-inset-right) calc(env(safe-area-inset-bottom) + 24px) env(safe-area-inset-left); }
+  header { display: flex; align-items: center; gap: 8px; padding: 10px 12px; position: sticky; top: 0; z-index: 5; background: var(--bg); border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 16px; margin: 0 auto 0 0; font-weight: 600; }
+  button, .btn { appearance: none; border: 1px solid var(--line); background: var(--panel); color: var(--text);
+    border-radius: 10px; padding: 8px 12px; font-size: 14px; cursor: pointer; font-family: inherit; }
+  button.primary { background: var(--accent); color: #0b1a2b; border-color: var(--accent); font-weight: 600; }
+  button.danger { color: var(--danger); }
+  button:disabled { opacity: .4; }
+  input[type=file] { display: none; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  .seg button { border: 0; border-radius: 0; background: transparent; }
+  .seg button.on { background: var(--accent); color: #0b1a2b; font-weight: 600; }
+  #toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 12px; }
+  #toolbar .zoom { margin-left: auto; display: flex; gap: 6px; align-items: center; }
+  #stage { position: relative; margin: 0 12px; height: 36vh; overflow: auto; background:
+    repeating-conic-gradient(#2a2e35 0% 25%, #23262c 0% 50%) 50% / 20px 20px; border-radius: 12px; border: 1px solid var(--line);
+    -webkit-overflow-scrolling: touch; }
+  #view { display: block; touch-action: auto; }
+  #stage.capture #view { touch-action: none; }
+  #placeholder { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--sub); text-align: center; padding: 20px; line-height: 1.7; }
+  #selbar, #status { margin: 8px 12px; }
+  #selbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px; background: var(--panel); border-radius: 12px; }
+  #status { color: var(--sub); font-size: 13px; min-height: 1.4em; white-space: pre-wrap; line-height: 1.6; }
+  #status.err { color: var(--danger); }
+  #layers { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 12px; }
+  #layers button { max-width: 46%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #layers button.on { border-color: var(--accent); color: var(--accent); }
+  #editor { margin: 8px 12px; background: var(--panel); border-radius: 12px; padding: 4px 12px 12px; }
+  #editor h2 { font-size: 13px; color: var(--sub); margin: 14px 0 6px; font-weight: 600; letter-spacing: .05em; }
+  .row { display: flex; align-items: center; gap: 8px; margin: 6px 0; flex-wrap: wrap; }
+  .row label { min-width: 4.5em; color: var(--sub); font-size: 13px; }
+  .row input[type=number] { width: 5.5em; }
+  .row input[type=range] { flex: 1; min-width: 120px; }
+  input, select, textarea { background: #1a1d22; color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; font-size: 16px; font-family: inherit; }
+  input[type=color] { width: 44px; height: 34px; padding: 2px; }
+  input[type=checkbox] { width: 20px; height: 20px; }
+  textarea { width: 100%; min-height: 70px; resize: vertical; }
+  select { max-width: 100%; }
+  #rank { font-size: 12px; color: var(--sub); line-height: 1.7; margin: 4px 0; }
+  #rank b { color: var(--text); font-weight: 600; }
+  .hint { font-size: 12px; color: var(--sub); line-height: 1.6; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 10px; }
+  details { margin-top: 12px; }
+  summary { color: var(--sub); font-size: 13px; }
+  [hidden] { display: none !important; }
+  #saveDlg { position: fixed; inset: 0; background: rgba(0,0,0,.8); z-index: 20; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 16px; gap: 12px; }
+  #saveDlg img { max-width: 100%; max-height: 70vh; border-radius: 8px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Aurora</h1>
+  <label class="btn" for="file">画像を開く</label>
+  <input type="file" id="file" accept="image/*">
+  <button id="btnSave" class="primary" disabled>保存</button>
+</header>
+
+<div id="toolbar">
+  <div class="seg" id="modes">
+    <button data-mode="pan" class="on">表示</button>
+    <button data-mode="select">範囲選択</button>
+    <button data-mode="move">移動</button>
+  </div>
+  <div class="zoom">
+    <button id="zoomOut">－</button>
+    <span id="zoomLabel">100%</span>
+    <button id="zoomIn">＋</button>
+  </div>
+</div>
+
+<div id="stage">
+  <canvas id="view" width="10" height="10"></canvas>
+  <div id="placeholder">「画像を開く」から画像を選んで。<br>「範囲選択」で文字を少し広めに囲み、「解析」を押す。</div>
+</div>
+
+<div id="selbar" hidden>
+  <div class="seg" id="dirSel">
+    <button data-dir="h" class="on">横書き</button>
+    <button data-dir="v">縦書き</button>
+  </div>
+  <label style="display:flex;align-items:center;gap:6px;font-size:13px"><input type="checkbox" id="optErase" checked>元の文字を消す</label>
+  <button id="btnAnalyze" class="primary">解析</button>
+  <button id="btnCancelSel">取消</button>
+</div>
+
+<div id="status"></div>
+
+<div id="layers"></div>
+
+<section id="editor" hidden>
+  <h2>文言</h2>
+  <textarea id="f-text" spellcheck="false"></textarea>
+  <div class="hint">認識が違うときは直接書き換えて。写真アプリの「テキスト認識表示」でコピーした文字を貼り付けてもいい。</div>
+  <div class="row">
+    <label>方向</label>
+    <select data-k="dir"><option value="h">横書き</option><option value="v">縦書き</option></select>
+  </div>
+
+  <h2>フォント</h2>
+  <div class="row"><select id="f-font" style="flex:1"></select></div>
+  <div id="rank"></div>
+  <div class="row">
+    <button id="btnRejudge">フォントを再判定</button>
+    <button id="btnRefit">サイズ・位置を再計算</button>
+  </div>
+  <div class="hint">文言を直したあとに押すと、直した文字で判定・計算し直す。</div>
+
+  <h2>サイズと配置</h2>
+  <div class="row"><label>サイズ</label><input type="range" data-k="size" min="4" max="400" step="0.5"><input type="number" data-k="size" step="0.5"></div>
+  <div class="row"><label>字間</label><input type="range" data-k="spacing" min="-50" max="200" step="0.5"><input type="number" data-k="spacing" step="0.5"></div>
+  <div class="row"><label>行間</label><input type="range" data-k="lineHeight" min="0.5" max="3" step="0.01"><input type="number" data-k="lineHeight" step="0.01"></div>
+  <div class="row"><label>回転</label><input type="range" data-k="rotation" min="-45" max="45" step="0.5"><input type="number" data-k="rotation" step="0.5"></div>
+  <div class="row"><label>X</label><input type="number" data-k="x" step="0.5"><label>Y</label><input type="number" data-k="y" step="0.5"></div>
+
+  <h2>塗り</h2>
+  <div class="row">
+    <select data-k="fill.type"><option value="solid">単色</option><option value="linear">グラデーション</option></select>
+    <input type="color" data-k="fill.color">
+    <input type="color" data-k="fill.color2" data-grad>
+  </div>
+  <div class="row" data-grad>
+    <label>角度</label><input type="number" data-k="fill.angle" step="1">
+    <select data-k="fill.scope"><option value="block">全体にかける</option><option value="line">行ごとにかける</option></select>
+  </div>
+
+  <h2>縁取り</h2>
+  <div class="row"><input type="checkbox" data-k="strokes.0.enabled"><label>内側</label><input type="color" data-k="strokes.0.color"><label style="min-width:auto">太さ</label><input type="number" data-k="strokes.0.width" step="0.5" min="0"></div>
+  <div class="row"><input type="checkbox" data-k="strokes.1.enabled"><label>外側</label><input type="color" data-k="strokes.1.color"><label style="min-width:auto">太さ</label><input type="number" data-k="strokes.1.width" step="0.5" min="0"></div>
+
+  <h2>影</h2>
+  <div class="row"><input type="checkbox" data-k="shadow.enabled"><input type="color" data-k="shadow.color"></div>
+  <div class="row"><label>X</label><input type="number" data-k="shadow.dx" step="0.5"><label>Y</label><input type="number" data-k="shadow.dy" step="0.5"></div>
+  <div class="row"><label>ぼかし</label><input type="number" data-k="shadow.blur" step="0.5" min="0"></div>
+
+  <h2>背景</h2>
+  <div class="row"><input type="checkbox" data-k="erase"><label style="min-width:auto">元の文字を消す</label></div>
+
+  <div class="row" style="margin-top:16px"><button id="btnDelete" class="danger">このレイヤーを削除</button></div>
+</section>
+
+<details style="margin:16px 12px">
+  <summary>使い方とオフライン</summary>
+  <div class="hint">
+    <p>1. 「画像を開く」で画像を選ぶ。<br>2. 「範囲選択」に切り替え、文字の周りを少し余白を残して囲む。縁取りや影も範囲に入れる。<br>3. 横書き／縦書きを選んで「解析」。<br>4. 解析結果が編集できる文字として重なる。下の欄で文言や色を直す。「移動」でドラッグして位置を調整。<br>5. 「保存」で画像を書き出す。</p>
+    <p>オフライン：一度ネットにつないだ状態で開けば、以後は機内モードでも動く。Safariの共有メニュー →「ホーム画面に追加」しておくと、アプリとして起動できる。</p>
+    <p id="fontInfo"></p>
+    <p id="swInfo"></p>
+  </div>
+</details>
+
+<div id="saveDlg" hidden>
+  <img id="saveImg" alt="">
+  <div class="hint" style="text-align:center">画像を長押しして「"写真"に保存」を選ぶ。</div>
+  <button id="saveClose">閉じる</button>
+</div>
+
+<script src="vendor/tesseract/tesseract.min.js"></script>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
