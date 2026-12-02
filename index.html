@@ -24,7 +24,7 @@
     padding: env(safe-area-inset-top) calc(env(safe-area-inset-right) + 8px) env(safe-area-inset-bottom) calc(env(safe-area-inset-left) + 8px); }
   #panel { flex: 0 0 auto; max-height: 44dvh; overflow-y: auto; -webkit-overflow-scrolling: touch; padding-bottom: 16px; border-top: 1px solid var(--line); margin-top: 8px; }
   header { display: flex; align-items: center; gap: 8px; padding: 10px 12px; flex: none; }
-  header h1 { font-size: 16px; white-space: nowrap; margin: 0 auto 0 0; font-weight: 600; }
+  header h1 { font-size: 16px; white-space: nowrap; margin: 0; font-weight: 600; }
   button, .btn { appearance: none; border: 1px solid var(--line); background: var(--panel); color: var(--text);
     border-radius: 10px; padding: 8px 12px; font-size: 14px; cursor: pointer; font-family: inherit; }
   button.primary { background: var(--accent); color: #0b1a2b; border-color: var(--accent); font-weight: 600; }
@@ -76,24 +76,32 @@
   details { margin-top: 12px; }
   summary { color: var(--sub); font-size: 13px; }
   [hidden] { display: none !important; }
+  body[data-tab="edit"] [data-only="extract"], body[data-tab="extract"] [data-only="edit"] { display: none !important; }
+  #tabs button { padding: 7px 12px; }
+  #layerActions button { font-size: 13px; padding: 6px 10px; }
+  header { flex-wrap: nowrap; }
+  header h1 { margin-right: 4px; }
+  #tabs { margin-right: auto; }
   #saveDlg { position: fixed; inset: 0; background: rgba(0,0,0,.8); z-index: 20; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 16px; gap: 12px; }
   #saveDlg img { max-width: 100%; max-height: 70vh; border-radius: 8px; }
 </style>
 </head>
-<body>
+<body data-tab="extract">
 <header>
   <h1>Aurora <small id="ver" style="color:var(--sub);font-weight:400;font-size:12px"></small></h1>
+  <div class="seg" id="tabs">
+    <button data-tab="extract" class="on">抽出</button>
+    <button data-tab="edit">編集</button>
+  </div>
   <label class="btn" for="file">開く</label>
   <input type="file" id="file" accept="image/*">
-  <label class="btn" for="fileB" id="lblB" aria-disabled="true">別画像へ</label>
-  <input type="file" id="fileB" accept="image/*">
   <button id="btnSave" class="primary" disabled>保存</button>
 </header>
 
 <div id="toolbar">
   <div class="seg" id="modes">
     <button data-mode="pan" class="on">表示</button>
-    <button data-mode="select">範囲選択</button>
+    <button data-mode="select" data-only="extract">範囲選択</button>
     <button data-mode="move">移動</button>
   </div>
   <button id="btnUndo" disabled aria-label="元に戻す">↶</button>
@@ -111,7 +119,7 @@
 </div>
 
 <div id="panel">
-<div id="selbar" hidden>
+<div id="selbar" hidden data-only="extract">
   <div class="seg" id="dirSel">
     <button data-dir="h">横書き</button>
     <button data-dir="v" class="on">縦書き</button>
@@ -124,8 +132,21 @@
 <div id="status"></div>
 
 <div id="layers"></div>
+<div id="layerActions" class="row" style="margin:4px 12px">
+  <button id="btnSend" data-only="extract" disabled>編集へ送る</button>
+  <button id="btnSendAll" data-only="extract" disabled>すべて送る</button>
+  <button id="btnAddText" data-only="edit">テキスト追加</button>
+  <button id="btnDup" data-only="edit" disabled>複製</button>
+  <button id="btnFront" data-only="edit" disabled>前面へ</button>
+  <button id="btnBack" data-only="edit" disabled>背面へ</button>
+  <button id="btnHide" data-only="edit" disabled>非表示</button>
+</div>
 
 <section id="editor" hidden>
+  <div class="row">
+    <button id="btnCopyStyle">装飾をコピー</button>
+    <button id="btnPasteStyle" disabled>装飾を貼り付け</button>
+  </div>
   <h2>文言</h2>
   <textarea id="f-text" spellcheck="false"></textarea>
   <div class="row">
@@ -136,7 +157,7 @@
   <h2>フォント</h2>
   <div class="row"><select id="f-font" style="flex:1"></select></div>
   <div id="rank"></div>
-  <div class="row" data-needres>
+  <div class="row" data-needres data-only="extract">
     <button id="btnRejudge">再判定</button>
     <button id="btnRefit">再計算</button>
   </div>
@@ -145,7 +166,7 @@
   <div class="row"><label>サイズ</label><input type="range" data-k="size" min="4" max="400" step="0.5"><input type="number" data-k="size" step="0.5"></div>
   <div class="row"><label>字間</label><input type="range" data-k="spacing" min="-50" max="200" step="0.5"><input type="number" data-k="spacing" step="0.5"></div>
   <div class="row"><label>行間</label><input type="range" data-k="lineHeight" min="0.5" max="3" step="0.01"><input type="number" data-k="lineHeight" step="0.01"></div>
-  <div class="row"><label>回転</label><input type="range" data-k="rotation" min="-45" max="45" step="0.5"><input type="number" data-k="rotation" step="0.5"></div>
+  <div class="row"><label>回転</label><input type="range" data-k="rotation" min="-180" max="180" step="0.5"><input type="number" data-k="rotation" step="0.5"></div>
   <div class="row"><label>X</label><input type="number" data-k="x" step="0.5"><label>Y</label><input type="number" data-k="y" step="0.5"></div>
 
   <h2>塗り</h2>
@@ -168,7 +189,7 @@
   <div class="row"><label>X</label><input type="number" data-k="shadow.dx" step="0.5"><label>Y</label><input type="number" data-k="shadow.dy" step="0.5"></div>
   <div class="row"><label>ぼかし</label><input type="number" data-k="shadow.blur" step="0.5" min="0"><label style="min-width:auto">強さ</label><input type="number" data-k="shadow.strength" step="1" min="1" max="8"></div>
 
-  <div data-needres>
+  <div data-needres data-only="extract">
   <h2>背景</h2>
   <div class="row"><input type="checkbox" data-k="erase"><label style="min-width:auto">元の文字を消す</label></div>
   </div>
@@ -179,7 +200,7 @@
 <details style="margin:16px 12px">
   <summary>使い方</summary>
   <div class="hint">
-    <p>範囲選択：文字を余白ごと囲んで「解析」<br>移動：ドラッグで移動、2本指で拡大縮小<br>別画像へ：文字を別の画像に移す<br>再判定・再計算：文言を直したあとに押す</p>
+    <p>抽出：範囲選択で文字を囲んで「解析」→「編集へ送る」<br>編集：載せたい画像を開く。移動モードで文字をドラッグ、四隅の丸で拡大縮小、上の丸で回転<br>2本指：画面の拡大縮小<br>装飾をコピー：選んだ文字の装飾を、別の文字に貼り付けられる</p>
     <p id="fontInfo"></p>
     <p id="swInfo"></p>
   </div>
