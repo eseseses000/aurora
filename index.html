@@ -34,8 +34,14 @@
   .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
   .seg button { border: 0; border-radius: 0; background: transparent; }
   .seg button.on { background: var(--accent); color: #0b1a2b; font-weight: 600; }
-  #toolbar { flex: none; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 12px; }
-  #toolbar .zoom { margin-left: auto; display: flex; gap: 6px; align-items: center; }
+  #toolbar { flex: none; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 12px; overflow-x: auto; }
+  #toolbar { gap: 6px; flex-wrap: nowrap; }
+  #toolbar button { padding: 8px 9px; }
+  #toolbar button { white-space: nowrap; font-size: 13px; }
+  #toolbar .seg button { padding: 8px 8px; }
+  #toolbar #btnUndo, #toolbar #btnRedo, #toolbar .zoom button { padding: 8px 8px; min-width: 32px; }
+  #toolbar .zoom { margin-left: auto; display: flex; gap: 4px; align-items: center; }
+  #zoomLabel { font-size: 12px; min-width: 2.6em; text-align: center; color: var(--sub); }
   #stage { position: relative; margin: 0 12px; flex: 1 1 auto; min-height: 160px; overflow: auto; background:
     repeating-conic-gradient(#2a2e35 0% 25%, #23262c 0% 50%) 50% / 20px 20px; border-radius: 12px; border: 1px solid var(--line);
     -webkit-overflow-scrolling: touch; }
@@ -90,6 +96,8 @@
     <button data-mode="select">範囲選択</button>
     <button data-mode="move">移動</button>
   </div>
+  <button id="btnUndo" disabled aria-label="元に戻す">↶</button>
+  <button id="btnRedo" disabled aria-label="やり直す">↷</button>
   <div class="zoom">
     <button id="zoomOut">－</button>
     <span id="zoomLabel">100%</span>
@@ -105,8 +113,8 @@
 <div id="panel">
 <div id="selbar" hidden>
   <div class="seg" id="dirSel">
-    <button data-dir="h" class="on">横書き</button>
-    <button data-dir="v">縦書き</button>
+    <button data-dir="h">横書き</button>
+    <button data-dir="v" class="on">縦書き</button>
   </div>
   <label style="display:flex;align-items:center;gap:6px;font-size:13px"><input type="checkbox" id="optErase" checked>元の文字を消す</label>
   <button id="btnAnalyze" class="primary">解析</button>

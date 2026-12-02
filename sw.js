@@ -1,5 +1,5 @@
 // オフライン用：アプリ本体と文字認識データをすべて端末に保存する
-const VERSION = 'aurora-v8';
+const VERSION = 'aurora-v9';
 const FILES = [
   './',
   'index.html',
