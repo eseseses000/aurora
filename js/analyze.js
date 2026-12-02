@@ -1024,7 +1024,7 @@ export function analyzeRegion(img, opts = {}) {
   for (let i = 0; i < N; i++) erase[i] = conn[i] && !(softHalo && softHalo[i]) ? 0 : 1;
   if (glowK >= 0 && shadow) {
     // 光彩のときは、文字の形を光彩の広がりだけ広げた範囲を消す
-    const e2 = dilate(G, w, h, shadow.blur + 4);
+    const e2 = dilate(G, w, h, shadow.blur / 2 + 4);
     for (let i = 0; i < N; i++) erase[i] = e2[i];
   }
 
@@ -1222,15 +1222,17 @@ export function refineWithMask(res, G) {
   const inv = G.map((v) => (v ? 0 : 1));
   const dOut = edt(inv, w, h);
   const thick = Math.max(2, median(Array.from(idx.filter((_, k) => k % 3 === 0), (i) => Math.sqrt(dIn[i]))) * 2);
-  const R = Math.max(8, Math.min(30, Math.round(thick * 2)));
+  const R = Math.max(8, Math.min(80, Math.round(thick * 4)));
   const nearC = [[], [], []], farC = [[], [], []];
-  const ext = [];
+  // 離れた位置の色：範囲選択の外周（文字から十分離れた画素）
+  const ringW = 3;
   for (let i = 0; i < N; i++) {
     if (G[i]) continue;
     const d = Math.sqrt(dOut[i]);
+    const x = i % w, y = (i / w) | 0;
     const l = rgb2lab(data[i * 4], data[i * 4 + 1], data[i * 4 + 2]);
     if (d >= 2 && d <= 4) for (let c = 0; c < 3; c++) nearC[c].push(l[c]);
-    else if (d >= R && d <= R + 4) for (let c = 0; c < 3; c++) farC[c].push(l[c]);
+    else if ((x < ringW || y < ringW || x >= w - ringW || y >= h - ringW) && d > thick) for (let c = 0; c < 3; c++) farC[c].push(l[c]);
   }
   let shadow = res.shadow;
   if (nearC[0].length && farC[0].length) {
@@ -1238,15 +1240,130 @@ export function refineWithMask(res, G) {
     if (dE(nc, fc) > 15) {
       // 光彩の広がり：近い色が続く距離
       let reach = R;
-      for (let d = 2; d <= R; d++) {
+      for (let d = 3; d <= R; d++) {
         const ring = [[], [], []];
         for (let i = 0; i < N; i += 2) if (!G[i] && Math.round(Math.sqrt(dOut[i])) === d) { const l = rgb2lab(data[i * 4], data[i * 4 + 1], data[i * 4 + 2]); for (let c = 0; c < 3; c++) ring[c].push(l[c]); }
         if (ring[0].length && dE(ring.map(median), fc) < dE(nc, fc) * 0.5) { reach = d; break; }
       }
-      shadow = { enabled: true, color: labHex(nc), dx: 0, dy: 0, blur: Math.max(2, reach * 3), strength: 5 };
+      shadow = { enabled: true, color: labHex(nc), dx: 0, dy: 0, blur: Math.max(2, reach * 3), strength: 5, reach };
     }
   }
   const strokes = res.strokes.map((s) => ({ ...s, enabled: false }));
-  const erase = dilate(G, w, h, (shadow && shadow.enabled ? shadow.blur : 0) + 4);
+  // 消す範囲：光彩がはっきり見える距離まで
+  const erase = dilate(G, w, h, (shadow && shadow.enabled ? (shadow.reach || shadow.blur / 2) : 0) + 4);
   return { ...res, G, gbox, lines, fill, shadow, strokes, strokeTotal: 0, erase };
+}
+
+
+// ---------- 文字単位の区切り（縦書き・横書き共通） ----------
+// 列（行）を文字ごとのセルに分ける。各セルは {a0, a1, c0, c1}（a：文字の並ぶ方向、c：幅方向）
+export function segmentCells(res, line) {
+  const { w, G } = res;
+  const v = res.dir === 'v';
+  const at = (a, c) => G[v ? a * w + c : c * w + a];
+  const minInk = Math.max(2, (line.c1 - line.c0) * 0.05);
+  const runs = [];
+  let s = -1, r0 = Infinity, r1 = -1;
+  for (let a = line.a0; a <= line.a1; a++) {
+    let on = false;
+    if (a < line.a1) {
+      let cnt = 0, l0 = Infinity, l1 = -1;
+      for (let c = line.c0; c < line.c1; c++) if (at(a, c)) { cnt++; if (c < l0) l0 = c; if (c > l1) l1 = c; }
+      if (cnt >= minInk) { on = true; if (l0 < r0) r0 = l0; if (l1 > r1) r1 = l1; }
+    }
+    if (on && s < 0) s = a;
+    if (!on && s >= 0) { runs.push({ a0: s, a1: a, c0: r0, c1: r1 + 1 }); s = -1; r0 = Infinity; r1 = -1; }
+  }
+  const n = runs.length;
+  if (!n) return [];
+  // 動的計画法：各文字が正方形に近く、文字の中に大きなすき間がない区切り方を選ぶ
+  const best = new Float64Array(n + 1).fill(Infinity), from = new Int32Array(n + 1);
+  best[0] = 0;
+  for (let j = 1; j <= n; j++) {
+    let c0 = Infinity, c1 = -1, maxGap = 0;
+    for (let i = j - 1; i >= 0; i--) {
+      c0 = Math.min(c0, runs[i].c0); c1 = Math.max(c1, runs[i].c1);
+      if (i < j - 1) maxGap = Math.max(maxGap, runs[i + 1].a0 - runs[i].a1);
+      const len = runs[j - 1].a1 - runs[i].a0, wid = Math.max(1, c1 - c0);
+      if (len > wid * 1.6) break;
+      const cost = Math.log(Math.max(len, 1) / wid) ** 2 + (maxGap > wid * 0.4 ? 2 : 0) + 0.02;
+      if (best[i] + cost < best[j]) { best[j] = best[i] + cost; from[j] = i; }
+    }
+    if (!isFinite(best[j])) { best[j] = best[j - 1] + 1; from[j] = j - 1; }
+  }
+  const cells = [];
+  for (let j = n; j > 0; j = from[j]) {
+    const seg = runs.slice(from[j], j);
+    cells.unshift({ a0: seg[0].a0, a1: seg[seg.length - 1].a1, c0: Math.min(...seg.map((r) => r.c0)), c1: Math.max(...seg.map((r) => r.c1)) });
+  }
+  return cells;
+}
+
+// 文字の大きさが変わるところで、列（行）を分ける
+export function splitBySize(res) {
+  const out = [];
+  for (const line of res.lines) {
+    const cells = segmentCells(res, line);
+    if (cells.length < 2) { out.push({ line, cells }); continue; }
+    const size = cells.map((c) => Math.max(c.a1 - c.a0, c.c1 - c.c0));
+    const med = (arr) => { const a = [...arr].sort((x, y) => x - y); return a[a.length >> 1]; };
+    // 小さい文字（っ・、など）は前後の文字の大きさに合わせる
+    const normal = size.map((sz, i) => {
+      const nb = size.slice(Math.max(0, i - 2), i + 3);
+      return sz >= med(nb) * 0.65;
+    });
+    // 境界の前後それぞれ3文字（通常の大きさの文字）の大きさの中央値を比べ、1.45倍以上違う所で分ける
+    const groups = [];
+    const nIdx = size.map((_, i) => i).filter((i) => normal[i]);
+    const cuts = [];
+    for (let k = 3; k <= nIdx.length - 3; k++) {
+      const before = nIdx.slice(Math.max(0, k - 3), k).map((i) => size[i]);
+      const after = nIdx.slice(k, k + 3).map((i) => size[i]);
+      const r = med(after) / med(before);
+      const q = Math.max(r, 1 / r);
+      if (q >= 1.5) cuts.push({ k, q });
+    }
+    // 近い候補のうち最も差が大きいものだけを残す
+    const keep = [];
+    for (const c of cuts) {
+      const last = keep[keep.length - 1];
+      if (last && c.k - last.k < 3) { if (c.q > last.q) keep[keep.length - 1] = c; }
+      else keep.push(c);
+    }
+    let start = 0;
+    for (const c of keep) {
+      const at = nIdx[c.k]; // この通常の文字から新しい部分
+      groups.push({ idx: Array.from({ length: at - start }, (_, j) => start + j) });
+      start = at;
+    }
+    groups.push({ idx: Array.from({ length: cells.length - start }, (_, j) => start + j) });
+    for (const g of groups) {
+      const cs = g.idx.map((k) => cells[k]);
+      out.push({
+        line: { a0: cs[0].a0, a1: cs[cs.length - 1].a1, c0: Math.min(...cs.map((c) => c.c0)), c1: Math.max(...cs.map((c) => c.c1)) },
+        cells: cs,
+      });
+    }
+  }
+  return out;
+}
+
+// 部分（1つの列・行）だけを対象にした解析結果を作る（塗りもその部分で読み直す）
+export function subResult(res, line) {
+  const { w, img, G, dir } = res;
+  const v = dir === 'v';
+  const box = v ? { x0: line.c0, x1: line.c1, y0: line.a0, y1: line.a1 } : { x0: line.a0, x1: line.a1, y0: line.c0, y1: line.c1 };
+  const data = img.data;
+  const samples = [];
+  const dIn = edt(G, w, res.h);
+  const idx = [];
+  for (let y = box.y0; y < box.y1; y++) for (let x = box.x0; x < box.x1; x++) { const i = y * w + x; if (G[i]) idx.push(i); }
+  const stp = Math.max(1, Math.floor(idx.length / 20000));
+  for (let j = 0; j < idx.length; j += stp) {
+    const i = idx[j];
+    if (dIn[i] < 2 && idx.length > 400) continue;
+    samples.push({ x: i % w, y: (i / w) | 0, lab: rgb2lab(data[i * 4], data[i * 4 + 1], data[i * 4 + 2]), rgb: [data[i * 4], data[i * 4 + 1], data[i * 4 + 2]] });
+  }
+  const fill = samples.length > 20 && !res.strokeTotal ? analyzeFill(samples, [line], dir, box) : res.fill;
+  return { ...res, lines: [line], gbox: box, fill };
 }

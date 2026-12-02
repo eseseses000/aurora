@@ -29,6 +29,51 @@ export const FONT_DEFS = [
 ];
 
 // 欧文を含めておくと、和文のフォールバック先が同じフォントでも判別できる
+// アプリに同梱しているフリーフォント（SIL Open Font License）
+export const BUNDLED = [
+  { file: 'DelaGothicOne-Regular.woff2', name: 'Dela Gothic One', label: 'Dela Gothic One', cat: 'ゴシック' },
+  { file: 'MPLUS1p-Black.woff2', name: 'M PLUS 1p Black', label: 'M PLUS 1p Black', cat: 'ゴシック' },
+  { file: 'ZenKakuGothicNew-Black.woff2', name: 'Zen Kaku Gothic New Black', label: 'Zen角ゴシックNew Black', cat: 'ゴシック' },
+  { file: 'RocknRollOne-Regular.woff2', name: 'RocknRoll One', label: 'ロックンロール One', cat: 'ポップ' },
+  { file: 'ShipporiMinchoB1-ExtraBold.woff2', name: 'Shippori Mincho B1 ExtraBold', label: 'しっぽり明朝B1 ExtraBold', cat: '明朝' },
+  { file: 'ZenOldMincho-Black.woff2', name: 'Zen Old Mincho Black', label: 'Zenオールド明朝 Black', cat: '明朝' },
+  { file: 'KaiseiDecol-Bold.woff2', name: 'Kaisei Decol Bold', label: '解星デコール Bold', cat: '明朝' },
+  { file: 'ZenMaruGothic-Black.woff2', name: 'Zen Maru Gothic Black', label: 'Zen丸ゴシック Black', cat: '丸ゴシック' },
+  { file: 'MPLUSRounded1c-ExtraBold.woff2', name: 'M PLUS Rounded 1c ExtraBold', label: 'M PLUS Rounded 1c ExtraBold', cat: '丸ゴシック' },
+  { file: 'KiwiMaru-Medium.woff2', name: 'Kiwi Maru Medium', label: 'キウイ丸 Medium', cat: '丸ゴシック' },
+  { file: 'RampartOne-Regular.woff2', name: 'Rampart One', label: 'ランパート One', cat: 'ポップ' },
+  { file: 'MochiyPopOne-Regular.woff2', name: 'Mochiy Pop One', label: 'モッチーポップ One', cat: 'ポップ' },
+  { file: 'HachiMaruPop-Regular.woff2', name: 'Hachi Maru Pop', label: 'はちまるポップ', cat: 'ポップ' },
+  { file: 'ReggaeOne-Regular.woff2', name: 'Reggae One', label: 'レゲエ One', cat: 'ポップ' },
+  { file: 'PottaOne-Regular.woff2', name: 'Potta One', label: 'ポッタ One', cat: 'ポップ' },
+  { file: 'YuseiMagic-Regular.woff2', name: 'Yusei Magic', label: 'ユセイマジック', cat: '手書き' },
+  { file: 'KleeOne-SemiBold.woff2', name: 'Klee One SemiBold', label: 'クレー One SemiBold', cat: '手書き' },
+].map((b) => ({ ...b, id: 'b-' + b.file.replace('.woff2', ''), family: 'Aurora ' + b.name, weight: 400, bundled: true }));
+
+const faces = new Map();
+// 同梱フォントを登録する（読み込みはまだしない）
+export function registerBundled() {
+  if (!('FontFace' in window)) return;
+  for (const b of BUNDLED) {
+    if (faces.has(b.id)) continue;
+    const ff = new FontFace(b.family, `url(${new URL('fonts/' + b.file, location.href).href})`, { weight: '400', style: 'normal' });
+    document.fonts.add(ff);
+    faces.set(b.id, ff);
+  }
+}
+// 同梱フォントを読み込む（id を指定するとその1つだけ）
+export async function loadBundled(id, onProgress) {
+  registerBundled();
+  const list = id ? [faces.get(id)].filter(Boolean) : [...faces.values()];
+  let n = 0;
+  await Promise.all(list.map((ff) => ff.load().catch((e) => console.error(e)).then(() => {
+    n++; if (onProgress) onProgress(n, list.length);
+  })));
+}
+export function bundledLoaded() {
+  return [...faces.values()].every((ff) => ff.status === 'loaded');
+}
+
 const PROBE = 'mWwiIg永あア字';
 
 function renderHash(font) {

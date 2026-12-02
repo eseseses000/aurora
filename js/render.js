@@ -186,7 +186,7 @@ export function renderLayer(layer, opts = {}) {
 
 const cache = new WeakMap();
 function cacheKey(layer) {
-  return JSON.stringify([layer.text, layer.dir, layer.family, layer.weight, layer.size, layer.spacing,
+  return JSON.stringify([layer._v, layer.text, layer.dir, layer.family, layer.weight, layer.size, layer.spacing,
     layer.lineHeight, layer.fill, layer.strokes, layer.shadow]);
 }
 

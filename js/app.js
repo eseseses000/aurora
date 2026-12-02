@@ -1,5 +1,7 @@
-import { analyzeRegion, inpaint, findLines, gradientEndpoints, localContrastMasks, refineWithMask } from './analyze.js';
-import { detectFonts, rankFonts, fitLayer } from './fonts.js';
+import { analyzeRegion, inpaint, findLines, gradientEndpoints, localContrastMasks, refineWithMask, splitBySize, subResult } from './analyze.js';
+import { detectFonts, rankFonts, fitLayer, BUNDLED, registerBundled, loadBundled, bundledLoaded } from './fonts.js';
+
+const APP_VERSION = 'v6'; // sw.js の VERSION と合わせる
 import { recognize, warmUp } from './ocr.js';
 import { drawLayer, hitLayer, layerCorners, textLines, layoutGlyphs } from './render.js';
 
@@ -127,7 +129,13 @@ function scaleLayer(l, k) {
 function rebuildBase() {
   const b = state.base.getContext('2d');
   b.drawImage(state.orig, 0, 0);
-  for (const l of state.layers) if (l.erase && l.patch) b.putImageData(l.patch.data, l.patch.x, l.patch.y);
+  const done = new Set();
+  for (const l of state.layers) {
+    if (!l.erase || !l.patch || done.has(l.patch)) continue;
+    done.add(l.patch);
+    if (l.patch.canvas) b.drawImage(l.patch.canvas, l.patch.x, l.patch.y);
+    else if (l.patch.data) b.putImageData(l.patch.data, l.patch.x, l.patch.y);
+  }
   state.dirty = true;
   requestRender();
 }
@@ -390,40 +398,70 @@ async function analyze() {
     if (tl.length) res.lines = findLines(res.G, res.w, res.h, dir, tl.length);
     else { ocrFailed = true; text = res.lines.map(() => 'テキスト').join('\n') || 'テキスト'; }
 
+    // 文字の大きさが途中で変わる場合は、変わるところでレイヤーを分ける
+    let units = [{ res, text }];
+    const parts = tl.length ? splitBySize(res) : [];
+    if (parts.length > res.lines.length) {
+      units = [];
+      // 部分ごとに認識する。文字数がセルの数と大きく違う場合は、全体の認識結果から文字数で切り分けて使う
+      const whole = [...tl.join('')];
+      let pos = 0;
+      for (const p of parts) {
+        const sub = subResult(res, p.line);
+        let t = '';
+        try { t = (await recognize(sub, dir)).text.replace(/\n/g, ''); } catch (e) { console.error(e); }
+        const n = p.cells.length;
+        const slice = whole.slice(pos, pos + n).join('');
+        pos += n;
+        if (!t || Math.abs([...t].length - n) > 1) t = slice || t;
+        units.push({ res: sub, text: t || 'テキスト' });
+      }
+    }
+
+    if (!bundledLoaded()) {
+      await loadBundled(null, (n, t) => setStatus(`フォントを読み込み中… ${n}/${t}`));
+    }
     setStatus('フォントを判定中…');
     await frame();
-    const rank = fonts.length ? rankFonts(res, text, fonts) : [];
-    const def = rank.length ? rank[0].def : { id: 'generic', label: '標準', family: 'sans-serif', weight: 400, cat: '' };
-    const fit = fitLayer(res, text, def, { x: r.x, y: r.y });
-    const layer = {
-      id: nextId++,
-      ...fit,
-      fontId: def.id,
-      fill: res.fill,
-      strokes: res.strokes,
-      shadow: { strength: 1, ...(res.shadow || { enabled: false, color: '#000000', dx: 3, dy: 3, blur: 0 }) },
-      erase: $('#optErase').checked,
-      rect: r,
-      res,
-      rank: rank.slice(0, 6).map((x) => ({ id: x.def.id, label: x.def.label, cat: x.def.cat, score: x.score })),
-    };
-    adjustGradient(layer);
-    const grow = 2 + Math.ceil(layer.shadow.enabled ? layer.shadow.blur : 0);
-    layer.patch = erasePatch(r, res.erase, grow);
-    state.layers.push(layer);
+    const grow = 3;
+    const patch = erasePatch(r, res.erase, grow);
+    const made = [];
+    for (const u of units) {
+      const rank = fonts.length ? rankFonts(u.res, u.text, fonts) : [];
+      const def = rank.length ? rank[0].def : { id: 'generic', label: '標準', family: 'sans-serif', weight: 400, cat: '' };
+      const fit = fitLayer(u.res, u.text, def, { x: r.x, y: r.y });
+      const layer = {
+        id: nextId++,
+        ...fit,
+        fontId: def.id,
+        fill: JSON.parse(JSON.stringify(u.res.fill)),
+        strokes: JSON.parse(JSON.stringify(u.res.strokes)),
+        shadow: { strength: 1, ...(u.res.shadow || { enabled: false, color: '#000000', dx: 3, dy: 3, blur: 0 }) },
+        erase: $('#optErase').checked,
+        rect: r,
+        res: u.res,
+        patch,
+        rank: rank.slice(0, 6).map((x) => ({ id: x.def.id, label: x.def.label, cat: x.def.cat, score: x.score })),
+      };
+      if (u.res.fill.model) layer.fill.model = u.res.fill.model;
+      adjustGradient(layer);
+      state.layers.push(layer);
+      made.push({ layer, def });
+    }
     state.sel = null;
     $('#selbar').hidden = true;
     rebuildBase();
-    selectLayer(layer);
+    selectLayer(made[0].layer);
     renderLayerList();
+    const layer = made[0].layer, def = made[0].def;
     const nStroke = layer.strokes.filter((s) => s.enabled).length;
-    const parts = [
+    const info = [
       layer.fill.type === 'linear' ? 'グラデ' : '単色',
       nStroke ? `縁${nStroke}層` : '縁なし',
       layer.shadow.enabled ? (layer.shadow.blur ? '影（ぼかし）' : '影') : '影なし',
       def.label,
     ];
-    setStatus(parts.join('／') + (ocrFailed ? '\n文言を認識できなかった' : ''));
+    setStatus(info.join('／') + (made.length > 1 ? `／大きさ別に${made.length}レイヤー` : '') + (ocrFailed ? '\n文言を認識できなかった' : ''));
   } catch (e) {
     console.error(e);
     setStatus('エラー：' + e.message, true);
@@ -445,7 +483,40 @@ function erasePatch(r, mask, grow) {
   for (let y = 0; y < eh; y++) for (let x = 0; x < ew; x++) {
     if (x < 2 || y < 2 || x >= ew - 2 || y >= eh - 2) M[y * ew + x] = 0;
   }
-  return { x: ex, y: ey, data: inpaint(big, M, grow) };
+  const filled = inpaint(big, M, grow);
+  // 消した部分だけを残し、境目をぼかす（ほかのレイヤーの消去結果を上書きしないため）
+  const Md = dilateMask(M, ew, eh, grow);
+  const soft = featherMask(Md, ew, eh, 4);
+  for (let i = 0; i < ew * eh; i++) filled.data[i * 4 + 3] = soft[i];
+  const c = document.createElement('canvas');
+  c.width = ew; c.height = eh;
+  c.getContext('2d').putImageData(filled, 0, 0);
+  return { x: ex, y: ey, canvas: c };
+}
+function dilateMask(M, w, h, r) {
+  const out = M.slice();
+  if (r <= 0) return out;
+  for (let it = 0; it < r; it++) {
+    const src = out.slice();
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      if (src[i]) continue;
+      if ((x > 0 && src[i - 1]) || (x < w - 1 && src[i + 1]) || (y > 0 && src[i - w]) || (y < h - 1 && src[i + w])) out[i] = 1;
+    }
+  }
+  return out;
+}
+// マスクの外側へ r 画素かけて透明にしていく
+function featherMask(M, w, h, r) {
+  const a = new Uint8ClampedArray(w * h);
+  let cur = M.slice();
+  for (let i = 0; i < w * h; i++) a[i] = M[i] ? 255 : 0;
+  for (let k = 1; k <= r; k++) {
+    const nx = dilateMask(cur, w, h, 1);
+    for (let i = 0; i < w * h; i++) if (nx[i] && !cur[i]) a[i] = Math.round(255 * (1 - k / (r + 1)));
+    cur = nx;
+  }
+  return a;
 }
 
 // グラデーションの端の色を、実際の描画範囲に合わせて計算し直す
@@ -513,11 +584,23 @@ function showEditor() {
   const sel = $('#f-font');
   sel.innerHTML = '';
   const list = fonts.length ? fonts : [{ id: 'generic', label: '標準', family: 'sans-serif', weight: 400 }];
+  // 系統ごとにまとめて並べる
+  const groups = new Map();
   list.forEach((f) => {
-    const o = document.createElement('option');
-    o.value = f.id; o.textContent = f.label;
-    sel.appendChild(o);
+    const key = (f.bundled ? '同梱：' : '') + (f.cat || 'その他');
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(f);
   });
+  for (const [key, fs] of groups) {
+    const og = document.createElement('optgroup');
+    og.label = key;
+    fs.forEach((f) => {
+      const o = document.createElement('option');
+      o.value = f.id; o.textContent = f.label;
+      og.appendChild(o);
+    });
+    sel.appendChild(og);
+  }
   sel.value = l.fontId;
   renderRank();
   $$('#editor [data-needres]').forEach((el) => (el.hidden = !l.res));
@@ -573,7 +656,13 @@ $('#f-font').addEventListener('change', (e) => {
   if (!l || !f) return;
   l.fontId = f.id; l.family = f.family; l.weight = f.weight;
   markDirty();
+  if (f.bundled) loadBundled(f.id).then(markDirtyAll);
 });
+// フォントの読み込みが終わったら、すべてのレイヤーを描き直す
+function markDirtyAll() {
+  state.layers.forEach((l) => { l._v = (l._v || 0) + 1; });
+  markDirty();
+}
 
 function resFor(l) {
   // 方向や行数が変わった場合に合わせて行を検出し直す
@@ -646,9 +735,12 @@ function initFonts() {
   fonts = detectFonts();
   const ios = fonts.filter((f) => !f.pc);
   if (ios.length) fonts = ios; // iPhone／Mac では PC 用候補を使わない
+  registerBundled();
+  fonts = fonts.concat(BUNDLED);
   $('#fontInfo').textContent = 'フォント：' + (fonts.map((f) => f.label).join('、') || 'なし');
 }
 initFonts();
+$('#ver').textContent = APP_VERSION;
 
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js').then(() => navigator.serviceWorker.ready).then(() => {

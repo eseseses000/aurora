@@ -1,4 +1,5 @@
 // 文字認識（PaddleOCR PP-OCRv5 の認識モデルを ONNX Runtime Web で実行）
+import { segmentCells } from './analyze.js';
 // 行の位置は analyze.js で求めた文字の形（res.G）と行（res.lines）を使う
 let session = null;
 let labels = null;
@@ -144,29 +145,9 @@ function stackColumn(res, line0, photo, mf = 1.15) {
     if (on && s < 0) s = y;
     if (!on && s >= 0) { runs.push({ y0: s, y1: y, x0: rx0, x1: rx1 + 1 }); s = -1; rx0 = Infinity; rx1 = -1; }
   }
-  if (!runs.length) return document.createElement('canvas');
   let cells = [];
   if (mf === 'dp') {
-    // 区切り方を動的計画法で選ぶ：各文字が正方形に近く、文字の中に大きなすき間がない区切り方
-    const n = runs.length;
-    const best = new Float64Array(n + 1).fill(Infinity), from = new Int32Array(n + 1);
-    best[0] = 0;
-    for (let j = 1; j <= n; j++) {
-      let x0 = Infinity, x1 = -1, maxGap = 0;
-      for (let i = j - 1; i >= 0; i--) {
-        x0 = Math.min(x0, runs[i].x0); x1 = Math.max(x1, runs[i].x1);
-        if (i < j - 1) maxGap = Math.max(maxGap, runs[i + 1].y0 - runs[i].y1);
-        const hh = runs[j - 1].y1 - runs[i].y0, ww = Math.max(1, x1 - x0);
-        if (hh > ww * 1.6) break;
-        const cost = Math.log(Math.max(hh, 1) / ww) ** 2 + (maxGap > ww * 0.4 ? 2 : 0) + 0.02;
-        if (best[i] + cost < best[j]) { best[j] = best[i] + cost; from[j] = i; }
-      }
-      if (!isFinite(best[j])) { best[j] = best[j - 1] + 1; from[j] = j - 1; }
-    }
-    for (let j = n; j > 0; j = from[j]) {
-      const seg = runs.slice(from[j], j);
-      cells.unshift({ y0: seg[0].y0, y1: seg[seg.length - 1].y1, x0: Math.min(...seg.map((r) => r.x0)), x1: Math.max(...seg.map((r) => r.x1)) });
-    }
+    cells = segmentCells({ ...res, dir: 'v' }, line).map((c) => ({ y0: c.a0, y1: c.a1, x0: c.c0, x1: c.c1 }));
   } else {
     // 正方形に近い大きさになるまで、上下に分かれた部品をまとめる
     for (const r of runs) {
@@ -178,6 +159,7 @@ function stackColumn(res, line0, photo, mf = 1.15) {
       cells.push({ ...r });
     }
   }
+  if (!cells.length) return document.createElement('canvas');
   // 近くの文字の幅（前後2文字の最大）を基準の大きさにする
   const S = 64, pad = 10;
   const base = cells.map((c, i) => {
@@ -225,7 +207,9 @@ export async function recognize(res, dir, onProgress) {
       const q = await recLine(img);
       if (q.text.trim() && q.conf > r.conf) r = q;
     }
-    if (r.text.trim()) { out.push(r.text.trim()); conf += r.conf; }
+    // 先頭と末尾の、ノイズから出やすい記号を除く
+    const t = r.text.trim().replace(/^[.\-·・:;,'`_~]+|[.\-·・:;,'`_~]+$/g, '').replace(/[.]{2,}/g, '');
+    if (t) { out.push(t); conf += r.conf; }
   }
   return { text: out.join('\n'), conf: out.length ? conf / out.length : 0 };
 }
